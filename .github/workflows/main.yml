@@ -17,9 +17,6 @@ concurrency:
   cancel-in-progress: false
 permissions:
   contents: write
-  # 403 on POST /releases with contents:write alone (observed 30.11.2026 on the
-  # v2.10.0 push; releases:write is the scope the release API demands)
-  releases: write
 env:
   # ref name goes through env, never interpolated into the shell, so an odd tag
   # name cannot inject commands
