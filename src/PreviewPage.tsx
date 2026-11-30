@@ -4,168 +4,350 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
 import { api } from "./lib/api";
-import type { Camera, GcodeSummary, PreviewScene, ViewDir } from "./lib/types";
+import { parsePreviewPayload, rgbCss, type GLPalette, type GLPayload } from "./lib/glpayload";
+import { cameraMatrix, viewBasis } from "./lib/preview3d";
+import type { Bounds, Camera, GcodeSummary, ViewDir } from "./lib/types";
 
-// Canvas paints exactly what preview.rs projects, redrawn under a single
-// client-side translate+scale: screen' = cam.ox + (cam.scale/base.scale) *
-// (screen - base.ox), which is project()'s own world->screen semantics seen
-// from the base camera the server fitted. So the 3-line anchor zoom (mirror
-// of preview.rs's zoom_at, pinned by preview.rs's test) and panning stay
-// client-side and never re-project points or cross IPC; the server scene is
-// only re-requested for a new file, a view change (ISO toggle or middle-drag
-// orbit), a resize refit, or Fit. The label color mirrors preview.rs's
-// python-side TEXT_FAINT (#2F5F73).
+// The toolpath crosses IPC exactly once, as raw f32 world-space bytes built
+// by preview.rs's gl_stream. From then on every camera move — orbit, pan,
+// zoom, resize refit — is a client-side matrix and a GPU redraw with no data
+// traffic: no re-projection, no serialization, no IPC. The old design asked
+// the server to re-project and JSON-serialize the whole path (42 MB on a
+// million-line program) per event and repainted it with ~2M canvas lineTo
+// calls — that is what froze the window mid-orbit.
+//
+// The per-frame projection is the JS mirror of preview.rs's view_basis +
+// project (same exact -90 basis stop; the Rust test
+// top_preset_is_the_python_formula_exactly pins that formula, as it pinned
+// the old client-side zoom mirror). A 2D overlay canvas paints only grid
+// labels; everything path-shaped is GPU lines, 1px wide like the canvas
+// strokes were. Colors ride in the payload header from preview.rs's COLOR_*
+// constants. The label color mirrors preview.rs's python-side TEXT_FAINT (#2F5F73).
 const LABEL_COLOR = "#2F5F73";
 // preset views; the angles must match VIEW_TOP/VIEW_ISO in preview.rs
 const VIEW_TOP: ViewDir = { yaw_deg: 0.0, tilt_deg: -90.0 };
 const VIEW_ISO: ViewDir = { yaw_deg: 45.0, tilt_deg: 35.264389682751755 };
+// mirrors preview.rs's old draw_grid rule: 50px step target snapped to
+// 1/2/5*10^n, grown again so no axis exceeds 500 lines (at extreme zoom the
+// 50px target alone iterates billions of grid lines)
+const GRID_TARGET_PX = 50;
+const GRID_LINE_CAP = 500;
 const nf = new Intl.NumberFormat("en-US");
 
 const pathFromUrl = () => new URLSearchParams(window.location.search).get("p") ?? "";
 
+const VERT_SRC = `attribute vec3 a_pos; uniform mat4 u_m;
+void main() { gl_Position = u_m * vec4(a_pos, 1.0); }`;
+const FRAG_SRC = `precision mediump float; uniform vec3 u_color;
+void main() { gl_FragColor = vec4(u_color, 1.0); }`;
+
+interface GLRes {
+  gl: WebGLRenderingContext;
+  prog: WebGLProgram;
+  uM: WebGLUniformLocation;
+  uColor: WebGLUniformLocation;
+  posLoc: number;
+  pathVbo: WebGLBuffer;
+  gridVbo: WebGLBuffer;
+}
+
+// grid geometry in WORLD coords (the old design rebuilt screen-space data per
+// scene); rotation is then free — the same matrix moves grid and toolpath.
+interface GridRes {
+  verts: Float32Array; // (x1,y1,0, x2,y2,0) per line; grid lines, then the 2 axes
+  nGrid: number;
+  labels: { x1: number; y1: number; x2: number; y2: number; val: number; left: boolean }[];
+}
+
+interface Live {
+  path: string;
+  payload: GLPayload | null; // null until the first upload; drives the loading overlay
+  gl: GLRes | null;
+  grid: GridRes | null;
+  gridDirty: boolean;
+  bounds: Bounds | null;
+  cam: Camera;
+  view: ViewDir;
+  w: number; // css px, kept fresh by the ResizeObserver (paint never touches layout)
+  h: number;
+  dpr: number;
+  loadSeq: number; // latest-wins guards: a late answer for an old file/view is dropped
+  fitSeq: number;
+  raf: number;
+  lastRaf: number;
+  fpsEMA: number;
+  fpsShown: number;
+}
+
 export default function PreviewPage() {
   const [path, setPath] = useState(pathFromUrl);
-  const [view, setView] = useState<ViewDir>(VIEW_TOP);
-  const [scene, setScene] = useState<PreviewScene | null>(null);
   const [stats, setStats] = useState<GcodeSummary | null>(null);
+  const [colors, setColors] = useState<GLPalette | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [isoOn, setIsoOn] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const labelRef = useRef<HTMLCanvasElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
-  const camRef = useRef<Camera | null>(null); // null asks the server to fit
-  // Latest-request-wins queue: every view change bumps want.rev with the state
-  // to request. One IPC flight at a time; after each response the flight
-  // re-reads want, so a newer path/view/camera always runs — a request is never
-  // dropped and never replayed from a stale closure. A response may adopt its
-  // server camera only when its request asked for a fit (cam null); otherwise
-  // the camera on screen is the user's and an obsolete response must not roll
-  // back a pan/zoom that happened mid-flight (preview.rs echoes sent cameras).
-  const want = useRef({ path: "", view: VIEW_TOP as ViewDir, cam: null as Camera | null, rev: 0 });
-  const applied = useRef(0);
-  const running = useRef(false);
-  const drag = useRef<{ x: number; y: number } | null>(null);
+  const fpsRef = useRef<HTMLSpanElement>(null);
 
-  const request = useCallback((patch?: { path?: string; view?: ViewDir }) => {
-    if (patch) Object.assign(want.current, patch);
-    want.current.cam = camRef.current;
-    want.current.rev += 1;
-    if (running.current) return; // the live flight will re-read want when it lands
-    running.current = true;
-    void (async () => {
-      try {
-        while (applied.current !== want.current.rev) {
-          const canvas = canvasRef.current;
-          if (!canvas) break;
-          const w = { ...want.current }; // snapshot: this flight is about w
-          const { width, height } = canvas.getBoundingClientRect();
-          const s = await api.previewScene({
-            path: w.path,
-            width: Math.max(1, Math.round(width)),
-            height: Math.max(1, Math.round(height)),
-            view: w.view,
-            camera: w.cam,
-          });
-          applied.current = w.rev;
-          if (w.cam === null) camRef.current = s.camera;
-          setScene(s);
-        }
-      } catch (e) {
-        console.error("preview_view failed:", e);
-      } finally {
-        running.current = false;
+  const live = useRef<Live>({
+    path: "",
+    payload: null,
+    gl: null,
+    grid: null,
+    gridDirty: false,
+    bounds: null,
+    cam: { ox: 0, oy: 0, scale: 1 },
+    view: { ...VIEW_TOP },
+    w: 1,
+    h: 1,
+    dpr: 1,
+    loadSeq: 0,
+    fitSeq: 0,
+    raf: 0,
+    lastRaf: 0,
+    fpsEMA: 0,
+    fpsShown: 0,
+  }).current;
+  live.path = path;
+
+  const rebuildGrid = useCallback(() => {
+    const L = live;
+    const b = L.bounds;
+    if (!b) return;
+    const s = Math.max(L.cam.scale, 1e-9);
+    const rawStep = GRID_TARGET_PX / s;
+    const magnitude = Math.pow(10, Math.floor(Math.log10(Math.max(rawStep, 1e-9))));
+    let step = magnitude;
+    for (const mult of [1, 2, 5, 10]) {
+      if (magnitude * mult >= rawStep) {
+        step = magnitude * mult;
+        break;
       }
-    })();
-  }, []);
+    }
+    step = Math.max(step, (b.max_x - b.min_x) / GRID_LINE_CAP, (b.max_y - b.min_y) / GRID_LINE_CAP);
+    const reach = (L.w + L.h) / s; // a world length whose projection spans the viewport
+    const cyMid = (b.min_y + b.max_y) / 2;
+    const cxMid = (b.min_x + b.max_x) / 2;
+    const verts: number[] = [];
+    const labels: GridRes["labels"] = [];
+    for (let gx = Math.floor(b.min_x / step) * step; gx <= b.max_x + step; gx += step) {
+      verts.push(gx, cyMid - reach, 0, gx, cyMid + reach, 0);
+      labels.push({ x1: gx, y1: cyMid - reach, x2: gx, y2: cyMid + reach, val: gx, left: false });
+    }
+    for (let gy = Math.floor(b.min_y / step) * step; gy <= b.max_y + step; gy += step) {
+      verts.push(cxMid - reach, gy, 0, cxMid + reach, gy, 0);
+      labels.push({ x1: cxMid - reach, y1: gy, x2: cxMid + reach, y2: gy, val: gy, left: true });
+    }
+    const nGrid = verts.length / 6;
+    verts.push(-reach, 0, 0, reach, 0, 0, 0, -reach, 0, 0, reach, 0);
+    L.grid = { verts: new Float32Array(verts), nGrid, labels };
+    L.gridDirty = true;
+  }, [live]);
 
-  // paint everything the Rust scene carries; only the camera transform is
-  // applied here (see the file header — same semantics as project())
-  const rafRef = useRef(0);
+  // paint is a pure read of refs + GL — it never asks the server for anything
   const paint = useCallback(() => {
+    const L = live;
     const canvas = canvasRef.current;
-    if (!canvas || !scene) return;
-    const dpr = window.devicePixelRatio || 1;
-    const { width, height } = canvas.getBoundingClientRect();
-    canvas.width = Math.round(width * dpr);
-    canvas.height = Math.round(height * dpr);
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    const base = scene.camera;
-    const cam = camRef.current ?? base;
-    const a = cam.scale / base.scale;
-    const e = cam.ox - a * base.ox;
-    const f = cam.oy - a * base.oy;
+    const R = L.gl;
+    if (!canvas || !R || !L.payload) return;
+    const { w, h, dpr } = L;
+    const cw = Math.round(w * dpr);
+    const ch = Math.round(h * dpr);
+    if (canvas.width !== cw || canvas.height !== ch) {
+      canvas.width = cw;
+      canvas.height = ch;
+      R.gl.viewport(0, 0, cw, ch);
+      const lc = labelRef.current;
+      if (lc) {
+        lc.width = cw;
+        lc.height = ch;
+      }
+    }
+    const gl = R.gl;
+    const { tilt_deg } = L.view;
+    const cam = L.cam;
+    const basis = viewBasis(L.view);
+    const m = cameraMatrix(basis, cam, w, h);
 
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = scene.background;
-    ctx.fillRect(0, 0, width, height);
+    gl.useProgram(R.prog);
+    gl.uniformMatrix4fv(R.uM, false, m);
+    const C = L.payload.colors;
+    gl.clearColor(C.bg[0], C.bg[1], C.bg[2], 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
 
-    ctx.setTransform(dpr * a, 0, 0, dpr * a, dpr * e, dpr * f);
-    ctx.lineWidth = 1 / a; // strokes keep their 1px visual weight under scale
-    for (const g of scene.grid) {
-      ctx.strokeStyle = g.color;
-      ctx.beginPath();
-      ctx.moveTo(g.x1, g.y1);
-      ctx.lineTo(g.x2, g.y2);
-      ctx.stroke();
+    gl.bindBuffer(gl.ARRAY_BUFFER, R.pathVbo);
+    gl.vertexAttribPointer(R.posLoc, 3, gl.FLOAT, false, 0, 0);
+    for (const [r, c] of [
+      [L.payload.ranges.rapid, C.rapid],
+      [L.payload.ranges.cut, C.cut],
+      [L.payload.ranges.arc, C.arc],
+    ] as const) {
+      if (!r.count) continue;
+      gl.uniform3f(R.uColor, c[0], c[1], c[2]);
+      gl.drawArrays(gl.LINES, r.start, r.count);
     }
 
-    // labels follow their grid line but stay 7px: the text is a world
-    // coordinate, so only its position belongs to the transform
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = LABEL_COLOR;
-    ctx.font = "7px monospace";
-    ctx.textAlign = "left";
-    ctx.textBaseline = "alphabetic";
-    for (const l of scene.labels) ctx.fillText(l.text, a * l.x + e, a * l.y + f);
-
-    ctx.setTransform(dpr * a, 0, 0, dpr * a, dpr * e, dpr * f);
-    for (const line of scene.lines) {
-      ctx.strokeStyle = line.color;
-      ctx.beginPath();
-      line.points.forEach(([x, y], i) => (i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
-      ctx.stroke();
+    // grid lives only in the untilted view, exactly like python's iso rule;
+    // no depth test anywhere: rapid -> cut -> arc in draw order, the painter
+    // semantics canvas strokes had
+    const G = L.grid;
+    if (G && tilt_deg === -90) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, R.gridVbo);
+      if (L.gridDirty) {
+        gl.bufferData(gl.ARRAY_BUFFER, G.verts, gl.DYNAMIC_DRAW);
+        L.gridDirty = false;
+      }
+      gl.vertexAttribPointer(R.posLoc, 3, gl.FLOAT, false, 0, 0);
+      gl.uniform3f(R.uColor, C.grid[0], C.grid[1], C.grid[2]);
+      gl.drawArrays(gl.LINES, 0, G.nGrid * 2);
+      gl.uniform3f(R.uColor, C.axis[0], C.axis[1], C.axis[2]);
+      gl.drawArrays(gl.LINES, G.nGrid * 2, 4);
     }
-  }, [scene]);
+
+    // labels: positions projected in JS, text stays 7px (it is a world value,
+    // not a world length); anchors reproduce python's bottom/left grid-label
+    // interpolation in screen space
+    const lc = labelRef.current;
+    const ctx = lc?.getContext("2d");
+    if (lc && ctx) {
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+      if (G && tilt_deg === -90) {
+        ctx.fillStyle = LABEL_COLOR;
+        ctx.font = "7px monospace";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "alphabetic";
+        const proj = (x: number, y: number): [number, number] => [
+          cam.ox + cam.scale * (basis[0] * x + basis[1] * y),
+          cam.oy + cam.scale * (basis[2] * x + basis[3] * y), // wz is 0 on the grid plane
+        ];
+        for (const g of G.labels) {
+          const p = g.left
+            ? leftAnchor(proj(g.x1, g.y1), proj(g.x2, g.y2))
+            : bottomAnchor(proj(g.x1, g.y1), proj(g.x2, g.y2), h);
+          if (!p || p[0] < 0 || p[0] > w || p[1] < 0 || p[1] > h) continue;
+          ctx.fillText(g.val.toFixed(0), p[0] + (g.left ? 4 : 2), p[1] + (g.left ? -2 : -12));
+        }
+      }
+    }
+
+    const now = performance.now();
+    if (L.fpsEMA > 0 && now - L.fpsShown > 1000 && fpsRef.current) {
+      fpsRef.current.textContent = `${Math.round(1000 / L.fpsEMA)} fps`;
+      L.fpsShown = now;
+    }
+  }, [live]);
 
   const schedulePaint = useCallback(() => {
-    // one repaint per frame, however many wheel/move events arrive
-    if (rafRef.current) return;
-    rafRef.current = requestAnimationFrame(() => {
-      rafRef.current = 0;
+    // one repaint per frame, however many wheel/move events arrive; the EMA
+    // tracks the rAF cadence between frames, which is what the user feels
+    const L = live;
+    if (L.raf) return;
+    L.raf = requestAnimationFrame((t) => {
+      L.raf = 0;
+      if (L.lastRaf && t - L.lastRaf < 500) {
+        L.fpsEMA = L.fpsEMA * 0.9 + (t - L.lastRaf) * 0.1;
+      }
+      L.lastRaf = t;
       paint();
     });
-  }, [paint]);
+  }, [live, paint]);
 
-  useEffect(() => {
-    paint();
-  }, [paint]);
+  // preview.rs draw_grid's label anchors, re-derived in screen space
+  const bottomAnchor = (a: [number, number], b: [number, number], h: number): [number, number] | null => {
+    const dx = b[0] - a[0];
+    const dy = b[1] - a[1];
+    const [lo, hi] = a[1] <= b[1] ? [a, b] : [b, a];
+    if (hi[1] < h) return hi; // whole line above the bottom edge
+    if (Math.abs(dy) < 1e-9 || lo[1] > h) return null;
+    const t = Math.min(1, (h - lo[1]) / Math.abs(dy));
+    return [lo[0] + Math.sign(dx) * Math.abs(dx) * t, h];
+  };
+  const leftAnchor = (a: [number, number], b: [number, number]): [number, number] | null => {
+    const dx = b[0] - a[0];
+    const dy = b[1] - a[1];
+    const [lo, hi] = a[0] <= b[0] ? [a, b] : [b, a];
+    if (hi[0] > 0) return hi; // whole line right of the left edge
+    if (Math.abs(dx) < 1e-9 || lo[0] > 0) return null;
+    const t = Math.min(1, -lo[0] / Math.abs(dx));
+    return [0, lo[1] + dy * t];
+  };
 
-  useEffect(() => () => cancelAnimationFrame(rafRef.current), []);
-
-  const statsReq = useRef(0);
-  useEffect(() => {
-    const my = ++statsReq.current; // ignore stats from an obsolete file
-    api.previewStats(path)
-      .then((s) => {
-        if (statsReq.current === my) setStats(s);
+  // the server owns the fit formula (preview.rs, pinned by its tests); the
+  // front end only asks for the camera that frames the current view.
+  const requestFit = useCallback(() => {
+    const L = live;
+    const seq = ++L.fitSeq;
+    const v = { ...L.view };
+    const p = L.path;
+    api
+      .previewFit({ path: p, width: Math.max(1, Math.round(L.w)), height: Math.max(1, Math.round(L.h)), view: v })
+      .then((cam) => {
+        if (L.fitSeq !== seq || L.path !== p) return;
+        // a camera answers the view it was asked for; if orbit moved during
+        // the flight, ask again rather than roll the framing back
+        if (L.view.yaw_deg !== v.yaw_deg || L.view.tilt_deg !== v.tilt_deg) {
+          requestFit();
+          return;
+        }
+        L.cam = cam;
+        rebuildGrid();
+        schedulePaint();
       })
-      .catch(() => {
-        if (statsReq.current === my) setStats(null);
-      });
-  }, [path]);
+      .catch((e) => console.error("preview_fit failed:", e));
+  }, [live, rebuildGrid, schedulePaint]);
+
+  const load = useCallback(
+    (p: string) => {
+      const L = live;
+      const seq = ++L.loadSeq;
+      setLoading(true);
+      setLoadError(null);
+      L.payload = null;
+      L.bounds = null;
+      L.grid = null;
+      L.view = { ...VIEW_TOP };
+      setIsoOn(false);
+      Promise.all([api.previewData(p), api.previewStats(p)])
+        .then(async ([buf, sum]) => {
+          if (L.loadSeq !== seq || L.path !== p) return;
+          const payload = parsePreviewPayload(buf);
+          const canvas = canvasRef.current;
+          if (!L.gl && canvas) L.gl = initGL(canvas);
+          if (!L.gl) throw new Error("WebGL is not available in this window.");
+          const gl = L.gl.gl;
+          gl.bindBuffer(gl.ARRAY_BUFFER, L.gl.pathVbo);
+          gl.bufferData(gl.ARRAY_BUFFER, payload.xyz, gl.STATIC_DRAW); // one upload, ever
+          L.payload = payload;
+          L.bounds = sum.bounds;
+          setStats(sum);
+          setColors(payload.colors);
+          const cam = await api.previewFit({
+            path: p,
+            width: Math.max(1, Math.round(L.w)),
+            height: Math.max(1, Math.round(L.h)),
+            view: L.view,
+          });
+          if (L.loadSeq !== seq || L.path !== p) return;
+          L.cam = cam;
+          rebuildGrid();
+          setLoading(false);
+          schedulePaint();
+        })
+        .catch((e) => {
+          if (L.loadSeq !== seq) return;
+          setLoadError(String(e));
+          setLoading(false);
+        });
+    },
+    [live, rebuildGrid, schedulePaint],
+  );
 
   useEffect(() => {
-    camRef.current = null; // new file or view change: refit
-    request({ path, view });
-  }, [path, view, request]);
-
-  // refit when the window resizes, like the old rect-change refit
-  useEffect(() => {
-    const ro = new ResizeObserver(() => {
-      camRef.current = null;
-      request();
-    });
-    if (wrapRef.current) ro.observe(wrapRef.current);
-    return () => ro.disconnect();
-  }, [request]);
+    load(path);
+  }, [path, load]);
 
   // a reused preview window gets its new file through this event
   useEffect(() => {
@@ -173,68 +355,96 @@ export default function PreviewPage() {
     return () => void un.then((u) => u());
   }, []);
 
-  const fit = () => {
-    camRef.current = null;
-    request();
-  };
+  // refit when the window resizes, like the old rect-change refit
+  useEffect(() => {
+    const wrap = wrapRef.current;
+    if (!wrap) return;
+    const measure = () => {
+      live.w = Math.max(1, wrap.clientWidth); // content box = the canvases' css size, no border math
+      live.h = Math.max(1, wrap.clientHeight);
+      live.dpr = window.devicePixelRatio || 1;
+    };
+    const ro = new ResizeObserver(() => {
+      measure();
+      rebuildGrid();
+      requestFit();
+      schedulePaint();
+    });
+    measure();
+    ro.observe(wrap);
+    return () => ro.disconnect();
+  }, [live, rebuildGrid, requestFit, schedulePaint]);
+
+  useEffect(() => () => cancelAnimationFrame(live.raf), [live]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
-      const cam = camRef.current;
-      if (!cam) return;
+      const L = live;
+      if (!L.payload) return;
       const rect = canvas.getBoundingClientRect();
       const cx = e.clientX - rect.left;
       const cy = e.clientY - rect.top;
       const f = e.deltaY > 0 ? 1 / 1.15 : 1.15; // wheel up = zoom in (python parity)
-      camRef.current = { ox: cx + (cam.ox - cx) * f, oy: cy + (cam.oy - cy) * f, scale: cam.scale * f };
-      schedulePaint(); // client-side only: the canvas transform does the zoom
+      // the 3-line anchor zoom — the formula pinned by preview.rs's test
+      L.cam = { ox: cx + (L.cam.ox - cx) * f, oy: cy + (L.cam.oy - cy) * f, scale: L.cam.scale * f };
+      rebuildGrid(); // the grid step tracks scale
+      schedulePaint();
     };
     canvas.addEventListener("wheel", onWheel, { passive: false });
     return () => canvas.removeEventListener("wheel", onWheel);
-  }, [schedulePaint]);
+  }, [live, rebuildGrid, schedulePaint]);
 
   const onMouseDown = (e: React.MouseEvent) => {
+    const L = live;
+    if (!L.payload) return;
     if (e.button === 1) {
-      // middle drag orbits: dx yaws, dy tilts between top (-90) and edge-on
-      // (90); each landed angle re-fits through the normal request queue
+      // middle drag orbits freely: yaw/tilt stay local and paint from refs
+      // while dragging; only the landed angle asks the server for its fit
+      // (pan/zoom resetting on rotation is the design, not a bug)
       e.preventDefault(); // WebView2 autoscroll/paste fights a middle drag
-      let x = e.clientX, y = e.clientY;
+      let x = e.clientX;
+      let y = e.clientY;
       const onMove = (ev: MouseEvent) => {
-        const dx = ev.clientX - x, dy = ev.clientY - y;
-        x = ev.clientX; y = ev.clientY;
-        setView((v) => ({
-          yaw_deg: v.yaw_deg + dx * 0.4,
-          tilt_deg: Math.min(90, Math.max(-90, v.tilt_deg + dy * 0.4)),
-        }));
+        L.view = {
+          yaw_deg: L.view.yaw_deg + (ev.clientX - x) * 0.4,
+          tilt_deg: Math.min(90, Math.max(-90, L.view.tilt_deg + (ev.clientY - y) * 0.4)),
+        };
+        x = ev.clientX;
+        y = ev.clientY;
+        schedulePaint();
       };
       const onUp = () => {
         window.removeEventListener("mousemove", onMove);
         window.removeEventListener("mouseup", onUp);
+        setIsoOn(L.view.yaw_deg === VIEW_ISO.yaw_deg && L.view.tilt_deg === VIEW_ISO.tilt_deg);
+        requestFit(); // landed angle: refit like the old per-land behavior
       };
       window.addEventListener("mousemove", onMove);
       window.addEventListener("mouseup", onUp);
       return;
     }
     if (e.button !== 0) return; // left = pan, as before
-    drag.current = { x: e.clientX, y: e.clientY };
+    let x = e.clientX;
+    let y = e.clientY;
     const onMove = (ev: MouseEvent) => {
-      const cam = camRef.current;
-      const d = drag.current;
-      if (!cam || !d) return;
-      camRef.current = { ...cam, ox: cam.ox + (ev.clientX - d.x), oy: cam.oy + (ev.clientY - d.y) };
-      drag.current = { x: ev.clientX, y: ev.clientY };
+      L.cam = { ...L.cam, ox: L.cam.ox + (ev.clientX - x), oy: L.cam.oy + (ev.clientY - y) };
+      x = ev.clientX;
+      y = ev.clientY;
       schedulePaint(); // client-side only: dragging is a canvas translation
     };
     const onUp = () => {
-      drag.current = null;
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
     };
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
+  };
+
+  const fit = () => {
+    requestFit();
   };
 
   const b = stats?.bounds;
@@ -244,6 +454,9 @@ export default function PreviewPage() {
       {name}
     </span>
   );
+  // the palette comes from the payload header (preview.rs COLOR_*); until it
+  // lands the legend waits with the overlay
+  const lc = (c: keyof GLPalette) => (colors ? rgbCss(colors[c]) : "transparent");
 
   return (
     <div className="flex h-full flex-col bg-isel-panel text-[13px] text-zinc-200 select-none">
@@ -251,14 +464,15 @@ export default function PreviewPage() {
         <div className="flex items-center gap-4">
           <span className="text-[12px] font-semibold tracking-widest text-zinc-300">PATH PREVIEW</span>
           <span className="flex items-center gap-3 text-[11px] text-zinc-400">
-            {legend("#00C0E0", "CUT")}
-            {legend("#3FD0B0", "ARC")}
-            {legend("#F0A020", "RAPID")}
+            {legend(lc("cut"), "CUT")}
+            {legend(lc("arc"), "ARC")}
+            {legend(lc("rapid"), "RAPID")}
           </span>
         </div>
-        <span className="font-mono text-[11px] text-zinc-500">
+        <span className="flex items-center gap-3 font-mono text-[11px] text-zinc-500">
           {stats &&
             `${nf.format(stats.counts.cut)} cut  ${nf.format(stats.counts.arc)} arc  ${nf.format(stats.counts.rapid)} rapid   W:${(b!.max_x - b!.min_x).toFixed(1)}  H:${(b!.max_y - b!.min_y).toFixed(1)} mm`}
+          <span ref={fpsRef} />
         </span>
       </div>
       <div className="flex items-center gap-3 px-4 py-2">
@@ -268,9 +482,12 @@ export default function PreviewPage() {
         <div className="flex items-center gap-2">
           <Checkbox
             id="iso"
-            checked={view.yaw_deg === VIEW_ISO.yaw_deg && view.tilt_deg === VIEW_ISO.tilt_deg}
+            checked={isoOn}
             onCheckedChange={(c) => {
-              setView(c === true ? VIEW_ISO : VIEW_TOP); // preset; middle-drag can leave custom angles
+              live.view = c === true ? { ...VIEW_ISO } : { ...VIEW_TOP }; // preset; middle-drag can leave custom angles
+              setIsoOn(c === true);
+              requestFit();
+              schedulePaint();
             }}
           />
           <Label htmlFor="iso" className="font-normal">
@@ -278,13 +495,49 @@ export default function PreviewPage() {
           </Label>
         </div>
       </div>
-      <div ref={wrapRef} className="min-h-0 flex-1 px-4 pb-4">
-        <canvas
-          ref={canvasRef}
-          onMouseDown={onMouseDown}
-          className="h-full w-full cursor-crosshair rounded-xl border border-white/[0.08]"
-        />
+      <div className="min-h-0 flex-1 px-4 pb-4">
+        <div ref={wrapRef} className="relative h-full w-full overflow-hidden rounded-xl border border-white/[0.08]">
+          <canvas ref={canvasRef} onMouseDown={onMouseDown} className="absolute inset-0 block h-full w-full cursor-crosshair" />
+          <canvas ref={labelRef} className="pointer-events-none absolute inset-0 block h-full w-full" />
+          {(loading || loadError) && (
+            <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-[#000E1A]">
+              <span className="text-[12px] text-zinc-400">{loadError ?? "Loading preview…"}</span>
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );
+}
+
+function initGL(canvas: HTMLCanvasElement): GLRes | null {
+  const gl = canvas.getContext("webgl", { antialias: true, alpha: false });
+  if (!gl) return null;
+  const mk = (type: number, src: string) => {
+    const sh = gl.createShader(type)!;
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh) ?? "shader failed");
+    return sh;
+  };
+  const prog = gl.createProgram()!;
+  gl.attachShader(prog, mk(gl.VERTEX_SHADER, VERT_SRC));
+  gl.attachShader(prog, mk(gl.FRAGMENT_SHADER, FRAG_SRC));
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog) ?? "link failed");
+  gl.useProgram(prog);
+  const uM = gl.getUniformLocation(prog, "u_m")!;
+  const uColor = gl.getUniformLocation(prog, "u_color")!;
+  const posLoc = gl.getAttribLocation(prog, "a_pos");
+  gl.enableVertexAttribArray(posLoc);
+  gl.disable(gl.DEPTH_TEST);
+  return {
+    gl,
+    prog,
+    uM,
+    uColor,
+    posLoc,
+    pathVbo: gl.createBuffer()!,
+    gridVbo: gl.createBuffer()!,
+  };
 }

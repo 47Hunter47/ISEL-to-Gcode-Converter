@@ -209,22 +209,37 @@ pub async fn preview_stats(
 }
 
 #[derive(Deserialize)]
-pub struct PreviewReq {
+pub struct FitReq {
     pub path: String,
     pub width: f32,
     pub height: f32,
     pub view: crate::preview::ViewDir,
-    /// None asks the server to fit the view (window opened or resized).
-    pub camera: Option<crate::preview::Camera>,
 }
 
+/// The toolpath as raw f32 bytes; the preview window uploads it once and
+/// every later camera move is client-side math. `tauri::ipc::Response` ships
+/// raw bytes and @tauri-apps/api hands them to JS as an ArrayBuffer — no JSON
+/// round trip for millions of floats (the old projected scene was 42 MB per
+/// request on a million-line program, re-sent per orbit event).
 #[tauri::command]
-pub async fn preview_view(
-    req: PreviewReq,
+pub async fn preview_data(
+    path: String,
     cache: tauri::State<'_, GcodeCache>,
-) -> Result<crate::preview::PreviewScene, String> {
+) -> Result<tauri::ipc::Response, String> {
+    let bytes = cache.with_parsed(&path, |d| Ok(crate::preview::gl_stream(d)))?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// The camera that frames a view in a viewport. The fit formula lives in
+/// preview.rs (pinned by its tests); the front end asks once per fit event —
+/// open, resize, Fit, orbit release — never mid-drag.
+#[tauri::command]
+pub async fn preview_fit(
+    req: FitReq,
+    cache: tauri::State<'_, GcodeCache>,
+) -> Result<crate::preview::Camera, String> {
     cache.with_parsed(&req.path, |d| {
-        Ok(crate::preview::scene(d, req.width, req.height, &req.view, req.camera.as_ref()))
+        Ok(crate::preview::fit(d, &req.view, req.width, req.height))
     })
 }
 

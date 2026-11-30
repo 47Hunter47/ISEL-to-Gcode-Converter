@@ -9,38 +9,18 @@ export interface Camera {
   scale: number;
 }
 
-export interface SceneLine {
-  points: [number, number][];
-  color: string;
+// commands::GcodeSummary — the stats bar's data only; geometry crosses as
+// binary payload (see glpayload.ts), never as JSON.
+export interface Bounds {
+  min_x: number;
+  max_x: number;
+  min_y: number;
+  max_y: number;
 }
 
-export interface GridLine {
-  x1: number;
-  y1: number;
-  x2: number;
-  y2: number;
-  color: string;
-}
-
-export interface GridLabel {
-  x: number;
-  y: number;
-  text: string;
-}
-
-export interface PreviewScene {
-  lines: SceneLine[];
-  grid: GridLine[];
-  labels: GridLabel[];
-  camera: Camera;
-  background: string;
-}
-
-// commands::GcodeSummary — the stats bar's data only; the geometry stays on
-// the Rust side and arrives projected, inside PreviewScene.
 export interface GcodeSummary {
   counts: { rapid: number; cut: number; arc: number };
-  bounds: { min_x: number; max_x: number; min_y: number; max_y: number };
+  bounds: Bounds;
 }
 
 // commands::preview_view request; view mirrors preview.rs ViewDir (degrees).
@@ -49,12 +29,12 @@ export interface ViewDir {
   tilt_deg: number;
 }
 
-export interface PreviewReq {
+// commands::preview_fit request; the answer is the fitted Camera.
+export interface FitReq {
   path: string;
   width: number;
   height: number;
   view: ViewDir;
-  camera: Camera | null;
 }
 
 // convert worker events (src-tauri/src/commands.rs)

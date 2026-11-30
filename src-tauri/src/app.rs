@@ -75,7 +75,8 @@ pub fn run_with(prefill: Option<String>) {
             commands::get_version,
             commands::get_corner_defaults,
             commands::preview_stats,
-            commands::preview_view,
+            commands::preview_data,
+            commands::preview_fit,
             commands::open_preview_window
         ])
         .setup(move |app| {

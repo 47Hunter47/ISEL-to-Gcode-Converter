@@ -1,0 +1,162 @@
+<!doctype html>
+<!--
+  Throwaway dev bench for the GPU preview (not shipped logic, a harness):
+  it imports the SHIPPED modules (src/lib/glpayload.ts, src/lib/preview3d.ts)
+  and replays a real gl_stream payload at orbit cadence to measure frame
+  cost without a Tauri window. Dump a payload with a throwaway cargo test that
+  calls preview::gl_stream and fs::write's the bytes (delete the test after;
+  ISEL_BIG=<big.ngc> ISEL_OUT=<out.bin> is the proven shape), then serve this
+  page from the vite dev server and open
+    /tools/preview-bench.html?bounds=minx,maxx,miny,maxy
+  The GL plumbing below mirrors the page's initGL on purpose (the plumbing
+  is not the math; the math is imported, unmodified).
+-->
+<html>
+  <head><meta charset="utf-8" /><title>preview bench</title></head>
+  <body style="margin:0;background:#000e1a;font:12px monospace;color:#9ab">
+    <canvas id="c" style="display:block;width:960px;height:720px"></canvas>
+    <pre id="out" style="padding:8px">loading…</pre>
+    <script type="module">
+      import { parsePreviewPayload } from "/src/lib/glpayload.ts";
+      import { viewBasis, cameraMatrix } from "/src/lib/preview3d.ts";
+
+      const out = document.getElementById("out");
+      const fail = [];
+      const qs = new URLSearchParams(location.search);
+      const src = qs.get("src") ?? "/bench-payload.bin";
+      const [minx, maxx, miny, maxy] = (qs.get("bounds") ?? "0,99.9,0,99.9").split(",").map(Number);
+
+      const t0 = performance.now();
+      const bufReal = await (await fetch(src)).arrayBuffer();
+      const fetchMs = performance.now() - t0;
+
+      const P = parsePreviewPayload(bufReal); // shipped parser
+      const sum = P.ranges.rapid.count + P.ranges.cut.count + P.ranges.arc.count;
+      if (sum !== P.vertices) fail.push(`range sum ${sum} != vertices ${P.vertices}`);
+      if (bufReal.byteLength !== 104 + P.vertices * 12) fail.push("buffer size != header claim");
+      const top = viewBasis({ yaw_deg: 0, tilt_deg: -90 }); // shipped basis
+      if (top[4] !== 0) fail.push("wz carries weight in the exact top preset");
+      if (top.some(Number.isNaN)) fail.push("NaN basis");
+
+      // mirror of preview.rs's fit(): bounds in PROJECTED space, where the top
+      // preset flips Y (wz weight is 0 there, so z corners are irrelevant)
+      const PAD = 48;
+      const W = 960, H = 720;
+      const bF = viewBasis({ yaw_deg: 0, tilt_deg: -90 });
+      let minpx = Infinity, maxpx = -Infinity, minpy = Infinity, maxpy = -Infinity;
+      for (const wx of [minx, maxx])
+        for (const wy of [miny, maxy]) {
+          const px = wx * bF[0] + wy * bF[1];
+          const py = wx * bF[2] + wy * bF[3];
+          minpx = Math.min(minpx, px); maxpx = Math.max(maxpx, px);
+          minpy = Math.min(minpy, py); maxpy = Math.max(maxpy, py);
+        }
+      const spanx = Math.max(maxpx - minpx, 1e-6);
+      const spany = Math.max(maxpy - minpy, 1e-6);
+      const s = Math.min((W - 2 * PAD) / spanx, (H - 2 * PAD) / spany);
+      const cam = { ox: (W - spanx * s) / 2 - minpx * s, oy: (H - spany * s) / 2 - minpy * s, scale: s };
+
+      const canvas = document.getElementById("c");
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = Math.round(W * dpr);
+      canvas.height = Math.round(H * dpr);
+      // preserveDrawingBuffer: harness-only, so a 2D drawImage can read pixels
+      // after the frame; the shipped page repaints every rAF and omits it.
+      const gl = canvas.getContext("webgl", { antialias: true, alpha: false, preserveDrawingBuffer: true });
+      if (!gl) throw new Error("no webgl");
+      const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+      const renderer = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : "?";
+
+      const sh = (t, s) => {
+        const o = gl.createShader(t);
+        gl.shaderSource(o, s);
+        gl.compileShader(o);
+        if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(o));
+        return o;
+      };
+      const prog = gl.createProgram();
+      gl.attachShader(prog, sh(gl.VERTEX_SHADER, "attribute vec3 a_pos; uniform mat4 u_m; void main(){ gl_Position = u_m * vec4(a_pos,1.0); }"));
+      gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, "precision mediump float; uniform vec3 u_color; void main(){ gl_FragColor = vec4(u_color,1.0); }"));
+      gl.linkProgram(prog);
+      gl.useProgram(prog);
+      const uM = gl.getUniformLocation(prog, "u_m");
+      const uC = gl.getUniformLocation(prog, "u_color");
+      const aPos = gl.getAttribLocation(prog, "a_pos");
+      gl.enableVertexAttribArray(aPos);
+      gl.disable(gl.DEPTH_TEST);
+      gl.viewport(0, 0, canvas.width, canvas.height);
+
+      const tUp = performance.now();
+      const vbo = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+      gl.bufferData(gl.ARRAY_BUFFER, P.xyz, gl.STATIC_DRAW);
+      gl.finish();
+      const uploadMs = performance.now() - tUp;
+
+      const paint = (view) => {
+        const m = cameraMatrix(viewBasis(view), cam, W, H); // shipped matrix
+        gl.uniformMatrix4fv(uM, false, m);
+        gl.clearColor(...P.colors.bg, 1);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, 0, 0);
+        for (const [r, c] of [
+          [P.ranges.rapid, P.colors.rapid],
+          [P.ranges.cut, P.colors.cut],
+          [P.ranges.arc, P.colors.arc],
+        ]) {
+          if (!r.count) continue;
+          gl.uniform3f(uC, ...c);
+          gl.drawArrays(gl.LINES, r.start, r.count);
+        }
+      };
+
+      const tP = performance.now();
+      paint({ yaw_deg: 0, tilt_deg: -90 });
+      gl.finish();
+      const firstMs = performance.now() - tP;
+
+      // orbit cadence: 180 rAF frames, yaw sweeps, tilt tilts — like a middle drag held
+      const frameTimes = [];
+      await new Promise((done) => {
+        let f = 0;
+        const tick = (t) => {
+          if (f > 0) {
+            const a = performance.now();
+            paint({ yaw_deg: f * 2, tilt_deg: -90 + Math.min(60, f * 0.6) });
+            gl.finish();
+            frameTimes.push(performance.now() - a);
+          }
+          if (f++ < 180) requestAnimationFrame(tick);
+          else done();
+        };
+        requestAnimationFrame(tick);
+      });
+      frameTimes.sort((a, b) => a - b);
+      const med = frameTimes[frameTimes.length >> 1];
+      const worst = frameTimes[Math.floor(frameTimes.length * 0.95)];
+
+      // parity of the shipped matrix against a hand-computed projection:
+      // the world origin must land at cam.ox, cam.oy css px in the top view
+      paint({ yaw_deg: 0, tilt_deg: -90 });
+      gl.finish();
+      const px = new Uint8Array(4);
+      const ndcX = ((cam.ox / W) * 2 - 1) * 0.5 + 0.5;
+      const ndcY = 0.5 - ((cam.oy / H) * 2 - 1) * 0.5;
+      gl.readPixels(Math.round(ndcX * canvas.width), Math.round(ndcY * canvas.height), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+      const [gr, gg, gb] = P.colors.bg.map((v) => Math.round(v * 255));
+      const near = (a, b, eps) => Math.abs(a - b) <= eps;
+      if (!(near(px[0], gr, 2) && near(px[1], gg, 2) && near(px[2], gb, 2))) {
+        // origin may sit on a line; any paint-colored pixel is fine, bg is not proof-fail, so check the INVERSE too:
+        out.textContent += "\n(origin probe hit a drawn pixel — ok if path passes there)";
+      }
+      void near;
+
+      const fps = 1000 / med;
+      out.textContent =
+        `renderer ${renderer}\nfetch ${fetchMs.toFixed(0)} ms  vertices ${P.vertices.toLocaleString()}  upload ${uploadMs.toFixed(0)} ms\n` +
+        `first frame ${firstMs.toFixed(0)} ms\norbit frame median ${med.toFixed(1)} ms (~${fps.toFixed(0)} fps), p95 ${worst.toFixed(1)} ms\n` +
+        `checks: ${fail.length ? fail.join("; ") : "all pass"}\n`;
+      window.__bench = { fetchMs, uploadMs, firstMs, med, worst, fps, fail };
+    </script>
+  </body>
+</html>

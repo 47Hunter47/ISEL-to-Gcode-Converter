@@ -11,7 +11,8 @@ written in English.
 - `src-tauri/` is the whole Rust program: library + one executable, `ISEL_to_Gcode`.
   `src/convert.rs` conversion, `src/corner.rs` optional corner feed reduction (read-only
   geometry analysis), `src/gcode.rs` G-code parser for the preview, `src/preview.rs` the
-  preview camera math (egui-free, testable without a window), `src/commands.rs` the Tauri
+  preview camera math + the GL payload builder (egui-free, testable without a window),
+  `src/commands.rs` the Tauri
   commands the UI calls, `src/app.rs` tauri window creation + startup diagnostics,
   `src/main.rs` a thin entry point (CLI first, GUI after).
 - The web UI lives in `src/` (Vite + React + TS + Tailwind v4 + shadcn/ui);
@@ -57,13 +58,20 @@ written in English.
 - Keep the startup log (`%TEMP%\ISEL_to_Gcode_startup.log`), the panic hook and the error
   box; on a machine where the window never appears, they are the only evidence.
 - Define colours in two places: the toolpath palette is the `COLOR_*` constants in
-  `preview.rs` (hex strings painted onto the canvas; the canvas adds nothing of its own
-  except the grid label color, which mirrors TEXT_FAINT); the UI chrome palette is CSS
-  custom properties in `src/styles.css` (`--isel-*`). The preview window paints exactly
-  what Rust projects.
-- Keep pan/zoom client-side in the preview page (pan offset + the 3-line anchor zoom
-  only; the Rust tests pin that formula) so dragging never waits on an IPC round trip;
-  all projected geometry comes from `preview.rs`.
+  `preview.rs`, packed into the payload header as normalized RGB (the page paints them
+  verbatim and adds nothing of its own except the grid label color, which mirrors
+  TEXT_FAINT); the UI chrome palette is CSS custom properties in `src/styles.css`
+  (`--isel-*`).
+- The preview sends the toolpath once: `preview_data` returns raw f32 bytes
+  (`tauri::ipc::Response` → ArrayBuffer) that go straight to a GPU vertex buffer; the
+  shader does the projection and orbit/pan/zoom never wait on IPC. The server answers
+  only `preview_fit` (on open, resize, Fit and orbit release).
+- The payload layout is a two-sided contract: the header offsets are pinned by a
+  `preview.rs` test and read by `src/lib/glpayload.ts`; the camera mirror lives in
+  `src/lib/preview3d.ts`. Touch the layout or the camera on one side and you touch the
+  other, then re-measure with `tools/preview-bench.html` (serve the repo through vite
+  dev, feed it a payload dumped by `tests/preview_bench`-style code, watch frame cost
+  and paint in chromium headless — `bringToFront` first or rAF never fires).
 - The preview is its own OS window (webview label `preview`, `preview.html?p=<path>`).
   Headless evidence: `ISEL_PREVIEW=<out.ngc>` opens the preview at startup and a second
   top-level window shows up via `EnumWindows`.

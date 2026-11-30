@@ -1,16 +1,25 @@
-// Toolpath preview scene data: the projection math python `open_preview()`
-// used (isel_to_gcode_gui.py lines 216-490) survives here as plain data, so it
-// stays testable headless and the preview window only paints what it is given.
-// The scene is rebuilt when the file, view mode, or viewport changes (and on
-// Fit); pan/zoom are a canvas transform in the front end over the projected
-// scene, so a drag or wheel tick never crosses IPC.
+// Toolpath preview data: the projection math python `open_preview()` used
+// (isel_to_gcode_gui.py lines 216-490) survives here as plain data, so it
+// stays testable headless and the preview window only draws what it is given.
+// What it is given: the toolpath as raw f32 bytes, ONCE (gl_stream below) —
+// world-space GL-ready vertices the window uploads to the GPU and thereafter
+// drives with a client-side camera matrix. The old contract (a projected,
+// JSON-serialized scene per view event) cost 42 MB of serialization per
+// orbit event on a million-line program and is what froze the preview window.
+// The camera math stays here and the front end mirrors it: view_basis + the
+// exact -90 preset stop are pinned by the tests below, the fit by the same
+// tests' fit assertions, and the JS mirror needs nothing fancier than asking
+// the server for a camera on open/resize/Fit/orbit-land.
+// The grid step rule and the label anchors from the old draw_grid now live
+// as the front end's mirror; the palette never leaves this file (COLOR_*
+// constants ride into the binary header, so canvas and legend paint one source).
 
 use crate::gcode::{GcodeParsed, Mt};
 use serde::{Deserialize, Serialize};
 
 // Same palette as the python reference preview: cyan = cutting, mint = arc,
 // amber = rapid. Everything else recedes so the toolpath is the only loud
-// thing on screen. Hex strings so the canvas can paint them directly.
+// thing on screen. Hex strings so a reader can diff them against python.
 pub const COLOR_CUT: &str = "#00C0E0";
 pub const COLOR_RAPID: &str = "#F0A020";
 pub const COLOR_ARC: &str = "#3FD0B0";
@@ -32,7 +41,7 @@ pub struct Camera {
 /// view byte-for-byte, (45, atan(1/sqrt(2))) is python's isometric up to the
 /// uniform 1/cos(tilt) = 1.224745 that `fit` absorbs into scale. A middle-drag
 /// orbit interpolates freely between and beyond them (front end owns the drag;
-/// each landed angle re-fits, like the old iso checkbox).
+/// each landed angle asks `fit` for a fresh camera, like the old iso checkbox).
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct ViewDir {
     pub yaw_deg: f32,
@@ -41,39 +50,6 @@ pub struct ViewDir {
 
 pub const VIEW_TOP: ViewDir = ViewDir { yaw_deg: 0.0, tilt_deg: -90.0 };
 pub const VIEW_ISO: ViewDir = ViewDir { yaw_deg: 45.0, tilt_deg: 35.264389682751755 };
-
-#[derive(Serialize)]
-pub struct SceneLine {
-    pub points: Vec<[f32; 2]>,
-    pub color: &'static str,
-}
-
-#[derive(Serialize)]
-pub struct GridLine {
-    pub x1: f32,
-    pub y1: f32,
-    pub x2: f32,
-    pub y2: f32,
-    pub color: &'static str,
-}
-
-#[derive(Serialize)]
-pub struct GridLabel {
-    pub x: f32,
-    pub y: f32,
-    pub text: String,
-}
-
-#[derive(Serialize)]
-pub struct PreviewScene {
-    pub lines: Vec<SceneLine>,
-    /// Grid and the X/Y zero axes in draw order; empty in any tilted view
-    /// (python drew neither in iso, and a tilted grid plane would be a guess).
-    pub grid: Vec<GridLine>,
-    pub labels: Vec<GridLabel>,
-    pub camera: Camera,
-    pub background: &'static str,
-}
 
 /// Orthographic basis rows (sx_x, sx_y, sy_x, sy_y, sy_z): screen x/y per
 /// world axis. At the pinned top preset use exact -1/0 — f32 cos(-90deg) is a
@@ -91,7 +67,10 @@ fn project_raw(b: &(f32, f32, f32, f32, f32), w: (f64, f64, f64)) -> [f32; 2] {
     [wx * b.0 + wy * b.1, wx * b.2 + wy * b.3 + wz * b.4]
 }
 
-/// world -> screen (python `project`).
+/// world -> screen (python `project`). The live window does this math in the
+/// GPU shader; this fn survives as the test-side reference the JS mirror and
+/// the fit are checked against.
+#[cfg(test)]
 fn project(cam: &Camera, v: &ViewDir, w: (f64, f64, f64)) -> [f32; 2] {
     let r = project_raw(&view_basis(v), w);
     [cam.ox + r[0] * cam.scale, cam.oy + r[1] * cam.scale]
@@ -132,143 +111,81 @@ pub fn fit(data: &GcodeParsed, v: &ViewDir, width: f32, height: f32) -> Camera {
     }
 }
 
-/// Projected polylines in draw order (rapid -> cut -> arc) plus the grid,
-/// axes and labels python painted under them.
-pub fn scene(
-    data: &GcodeParsed,
-    width: f32,
-    height: f32,
-    view: &ViewDir,
-    camera: Option<&Camera>,
-) -> PreviewScene {
-    let cam = camera.copied().unwrap_or_else(|| fit(data, view, width, height));
+/// Header length of the binary toolpath payload (see gl_stream). The front
+/// end's parser (src/lib/glpayload.ts) re-derives the offsets; the wire test
+/// below pins this side.
+pub const PAYLOAD_HEADER_BYTES: usize = 104;
 
-    let mut lines = Vec::new();
-    for (mt, color) in [(Mt::Rapid, COLOR_RAPID), (Mt::Cut, COLOR_CUT), (Mt::Arc, COLOR_ARC)] {
-        for (gmt, pts) in &data.groups {
-            if *gmt != mt || pts.len() < 2 {
-                continue;
-            }
-            lines.push(SceneLine {
-                points: pts.iter().map(|p| project(&cam, view, *p)).collect(),
-                color,
-            });
-        }
-    }
-
-    let mut grid = Vec::new();
-    let mut labels = Vec::new();
-    if view.tilt_deg == -90.0 {
-        draw_grid(data, &cam, view, width, height, &mut grid, &mut labels);
-    }
-
-    PreviewScene {
-        lines,
-        grid,
-        labels,
-        camera: cam,
-        background: COLOR_BG,
+fn nib(b: u8) -> u32 {
+    match b {
+        b'0'..=b'9' => (b - b'0') as u32,
+        b'a'..=b'f' => (b - b'a') as u32 + 10,
+        b'A'..=b'F' => (b - b'A') as u32 + 10,
+        _ => 0, // never for our own constants; a bad literal shows up in the test
     }
 }
 
-/// Grid step, lines and labels from the old `Preview::draw_grid`, returned as
-/// data instead of painted. The zero axes come back as grid lines too.
-/// The step is grown a second time if needed so the total line count is
-/// bounded: at extreme zoom the 50px target step iterates billions of times.
-const GRID_LINE_CAP: f64 = 500.0; // per axis; the toolpath, not the grid, is the point
+/// "#RRGGBB" -> 0..1 rgb for the GPU; the palette's single source stays the
+/// COLOR_* constants above.
+fn hex_rgb(hex: &str) -> [f32; 3] {
+    let d = hex.as_bytes();
+    let c = |i: usize| ((nib(d[i]) << 4 | nib(d[i + 1])) as f32) / 255.0;
+    [c(1), c(3), c(5)]
+}
 
-fn draw_grid(
-    data: &GcodeParsed,
-    cam: &Camera,
-    view: &ViewDir,
-    width: f32,
-    height: f32,
-    grid: &mut Vec<GridLine>,
-    labels: &mut Vec<GridLabel>,
-) {
-    let b = &data.bounds;
-    let s = cam.scale.max(1e-9);
-    let raw_step = (50.0 / s) as f64;
-    let magnitude = 10f64.powf(raw_step.max(1e-9).log10().floor());
-    let mut grid_step = magnitude;
-    for mult in [1.0, 2.0, 5.0, 10.0] {
-        if magnitude * mult >= raw_step {
-            grid_step = magnitude * mult;
-            break;
-        }
-    }
-    // cap: lines per axis is span/step, so a floor on the step bounds the loop
-    // (NaN never arrives: bounds and step are finite once scale is finite)
-    let span_x = (b.max_x - b.min_x).max(0.0);
-    let span_y = (b.max_y - b.min_y).max(0.0);
-    grid_step = grid_step.max(span_x / GRID_LINE_CAP).max(span_y / GRID_LINE_CAP);
-
-    // Top-view basis (wz never enters; the grid plane lives at z=0) and a
-    // world length whose projection always spans the viewport, so each grid
-    // line is one full projected line — the old viewport-aligned stubs only
-    // worked while yaw was 0 and are wrong for an orbited top view.
-    let bs = view_basis(view);
-    let pt = |wx: f64, wy: f64| {
-        [cam.ox + (wx as f32 * bs.0 + wy as f32 * bs.1) * s,
-         cam.oy + (wx as f32 * bs.2 + wy as f32 * bs.3) * s]
-    };
-    let reach = ((width + height) / s) as f64;
-    // label anchor: where the line crosses the canvas bottom (gx) or left
-    // edge (gy), interpolated - reproduces the python label placement exactly
-    // at yaw 0 and stays correct as the view rotates.
-    let bottom_label = |a: [f32; 2], bb: [f32; 2]| -> Option<[f32; 2]> {
-        let (dx, dy) = (bb[0] - a[0], bb[1] - a[1]);
-        let lo = if a[1] <= bb[1] { (a, bb) } else { (bb, a) };
-        if lo.1[1] < height && (dy.abs() < 1e-9 || lo.1[1] == height) {
-            return Some([lo.1[0], lo.1[1]]); // whole line above the bottom edge
-        }
-        if dy.abs() < 1e-9 || lo.0[1] > height {
-            return None;
-        }
-        let t = (height - lo.0[1]) / dy.abs();
-        Some([lo.0[0] + dx.signum() * dx.abs() * t.min(1.0), height])
-    };
-    let left_label = |a: [f32; 2], bb: [f32; 2]| -> Option<[f32; 2]> {
-        let (dx, dy) = (bb[0] - a[0], bb[1] - a[1]);
-        let lo = if a[0] <= bb[0] { (a, bb) } else { (bb, a) };
-        if lo.1[0] > 0.0 && (dx.abs() < 1e-9 || lo.1[0] == 0.0) {
-            return Some([lo.1[0], lo.1[1]]); // whole line right of the left edge
-        }
-        if dx.abs() < 1e-9 || lo.0[0] > 0.0 {
-            return None;
-        }
-        let t = (0.0 - lo.0[0]) / dx.abs();
-        Some([0.0, lo.0[1] + dy * t.min(1.0)])
-    };
-
-    let cy_mid = (b.min_y + b.max_y) / 2.0;
-    let mut gx = (b.min_x / grid_step).floor() * grid_step;
-    while gx <= b.max_x + grid_step {
-        let (a, bb) = (pt(gx, cy_mid - reach), pt(gx, cy_mid + reach));
-        grid.push(GridLine { x1: a[0], y1: a[1], x2: bb[0], y2: bb[1], color: COLOR_GRID });
-        if let Some(p) = bottom_label(a, bb) {
-            if p[0] >= 0.0 && p[0] <= width {
-                labels.push(GridLabel { x: p[0] + 2.0, y: p[1] - 12.0, text: format!("{:.0}", gx) });
+/// GL-ready toolpath in one flat little-endian buffer: world-space f32 xyz
+/// triples with every polyline pre-expanded into independent GL_LINES pairs,
+/// grouped by move type in the old draw order (rapid -> cut -> arc). Header:
+///   u32 version(1) | u32 vertex_count |
+///   6 x [f32 r, g, b] in order rapid, cut, arc, bg, grid, axis |
+///   3 x [u32 start, u32 count] in order rapid, cut, arc |
+/// then vertex_count * 3 f32 xyz. A group of fewer than 2 points contributes
+/// nothing (python drew no line from a lone point).
+pub fn gl_stream(data: &GcodeParsed) -> Vec<u8> {
+    // build the vertex body first (the exact count is only known after the
+    // zero-length skip), then prepend the header that reports that count
+    let mut body: Vec<u8> = Vec::new();
+    let mut vert = 0u32;
+    let mut ranges = [(0u32, 0u32); 3];
+    for (i, mt) in [Mt::Rapid, Mt::Cut, Mt::Arc].iter().enumerate() {
+        let start = vert;
+        for (gmt, pts) in &data.groups {
+            if *gmt != *mt || pts.len() < 2 {
+                continue;
+            }
+            for pair in pts.windows(2) {
+                // consecutive moves share their junction (python pushed both
+                // endpoints of each move), so equal-neighbour pairs are the
+                // zero-length segment between them; a GL line of zero length
+                // antialiases to a dot the real segments already cover
+                if pair[0] == pair[1] {
+                    continue;
+                }
+                for p in pair {
+                    for f in [p.0 as f32, p.1 as f32, p.2 as f32] {
+                        body.extend_from_slice(&f.to_le_bytes());
+                    }
+                    vert += 1;
+                }
             }
         }
-        gx += grid_step;
+        ranges[i] = (start, vert - start);
     }
-    let cx_mid = (b.min_x + b.max_x) / 2.0;
-    let mut gy = (b.min_y / grid_step).floor() * grid_step;
-    while gy <= b.max_y + grid_step {
-        let (a, bb) = (pt(cx_mid - reach, gy), pt(cx_mid + reach, gy));
-        grid.push(GridLine { x1: a[0], y1: a[1], x2: bb[0], y2: bb[1], color: COLOR_GRID });
-        if let Some(p) = left_label(a, bb) {
-            if p[1] >= 0.0 && p[1] <= height {
-                labels.push(GridLabel { x: p[0] + 4.0, y: p[1] - 2.0, text: format!("{:.0}", gy) });
-            }
+    let mut out: Vec<u8> = Vec::with_capacity(PAYLOAD_HEADER_BYTES + body.len());
+    out.extend_from_slice(&1u32.to_le_bytes()); // version
+    out.extend_from_slice(&vert.to_le_bytes()); // vertex_count
+    for c in [COLOR_RAPID, COLOR_CUT, COLOR_ARC, COLOR_BG, COLOR_GRID, COLOR_AXIS] {
+        for f in hex_rgb(c) {
+            out.extend_from_slice(&f.to_le_bytes());
         }
-        gy += grid_step;
     }
-    let (ax0, ax1) = (pt(-reach, 0.0), pt(reach, 0.0));
-    grid.push(GridLine { x1: ax0[0], y1: ax0[1], x2: ax1[0], y2: ax1[1], color: COLOR_AXIS });
-    let (ay0, ay1) = (pt(0.0, -reach), pt(0.0, reach));
-    grid.push(GridLine { x1: ay0[0], y1: ay0[1], x2: ay1[0], y2: ay1[1], color: COLOR_AXIS });
+    for (start, count) in ranges {
+        out.extend_from_slice(&start.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+    }
+    debug_assert_eq!(out.len(), PAYLOAD_HEADER_BYTES);
+    out.extend_from_slice(&body);
+    out
 }
 
 #[cfg(test)]
@@ -285,6 +202,63 @@ mod tests {
             counts: Counts { rapid: 1, cut: 2, arc: 0 },
             bounds: Bounds { min_x: 0.0, max_x: 100.0, min_y: 0.0, max_y: 50.0 },
         }
+    }
+
+    fn u32_at(b: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
+    }
+    fn f32_at(b: &[u8], off: usize) -> f32 {
+        f32::from_le_bytes(b[off..off + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn gl_stream_wire_layout_matches_the_documented_offsets() {
+        let b = gl_stream(&sample());
+        assert_eq!(u32_at(&b, 0), 1, "version");
+        // the rapid group is one zero-length segment (both points equal) ->
+        // skipped, exactly as canvas drew nothing for it; the cut group's two
+        // real segments give 4 vertices
+        assert_eq!(u32_at(&b, 4), 4, "two cut segments, no zero-length lines");
+        // header colors, in the documented order: rapid #F0A020 at offset 8
+        assert_eq!(
+            (f32_at(&b, 8), f32_at(&b, 12), f32_at(&b, 16)),
+            (0xF0 as f32 / 255.0, 0xA0 as f32 / 255.0, 0x20 as f32 / 255.0)
+        );
+        // bg #000E1A is the 4th color -> offset 8 + 3*12
+        assert_eq!(
+            (f32_at(&b, 44), f32_at(&b, 48), f32_at(&b, 52)),
+            (0.0, 0x0E as f32 / 255.0, 0x1A as f32 / 255.0)
+        );
+        // ranges: rapid (0,0), cut (0,4), arc (4,0) at offsets 80/88/96
+        assert_eq!((u32_at(&b, 80), u32_at(&b, 84)), (0, 0));
+        assert_eq!((u32_at(&b, 88), u32_at(&b, 92)), (0, 4));
+        assert_eq!((u32_at(&b, 96), u32_at(&b, 100)), (4, 0));
+        assert_eq!(b.len(), PAYLOAD_HEADER_BYTES + 4 * 12);
+        // cut segment pairs: (0,0,0)->(100,0,0) then (100,0,0)->(100,50,0)
+        assert_eq!(
+            (f32_at(&b, 104), f32_at(&b, 108), f32_at(&b, 112)),
+            (0.0, 0.0, 0.0)
+        );
+        assert_eq!(
+            (f32_at(&b, 116), f32_at(&b, 120), f32_at(&b, 124)),
+            (100.0, 0.0, 0.0)
+        );
+        assert_eq!(
+            (f32_at(&b, 104 + 3 * 12), f32_at(&b, 104 + 3 * 12 + 4), f32_at(&b, 104 + 3 * 12 + 8)),
+            (100.0, 50.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn gl_stream_skips_groups_without_a_line() {
+        let data = GcodeParsed {
+            groups: vec![(Mt::Cut, vec![(1.0, 2.0, 3.0)]), (Mt::Rapid, vec![])],
+            counts: Counts { rapid: 0, cut: 1, arc: 0 },
+            bounds: Bounds { min_x: 1.0, max_x: 1.0, min_y: 2.0, max_y: 2.0 },
+        };
+        let b = gl_stream(&data);
+        assert_eq!(b.len(), PAYLOAD_HEADER_BYTES, "a lone point draws no line");
+        assert_eq!(u32_at(&b, 4), 0);
     }
 
     #[test]
@@ -324,10 +298,14 @@ mod tests {
         let ay = project_raw(&b, (0.0, 1.0, 0.0));
         let az = project_raw(&b, (0.0, 0.0, 1.0));
         let len = |p: [f32; 2]| p[0].hypot(p[1]);
-        assert!((len(ax) - len(ay)).abs() < 1e-4 && (len(ay) - len(az)).abs() < 1e-4,
-            "iso must foreshorten all three axes equally: {} {} {}", len(ax), len(ay), len(az));
-        assert!(ax[0] > 0.0 && ax[1] > 0.0 && ay[0] < 0.0 && ay[1] > 0.0 && az[1] < 0.0,
-            "{:?} {:?} {:?}", ax, ay, az);
+        assert!(
+            (len(ax) - len(ay)).abs() < 1e-4 && (len(ay) - len(az)).abs() < 1e-4,
+            "iso must foreshorten all three axes equally: {} {} {}",
+            len(ax),
+            len(ay),
+            len(az)
+        );
+        assert!(ax[0] > 0.0 && ax[1] > 0.0 && ay[0] < 0.0 && ay[1] > 0.0 && az[1] < 0.0, "{:?} {:?} {:?}", ax, ay, az);
     }
 
     #[test]
@@ -348,42 +326,16 @@ mod tests {
         let after = project(&zoomed, &VIEW_TOP, anchor_world);
         assert!((after[0] - before[0]).abs() < 0.01 && (after[1] - before[1]).abs() < 0.01);
     }
-
-    #[test]
-    fn extreme_zoom_and_degenerate_viewports_keep_grid_work_bounded() {
-        // 1e9 px/mm over a 100mm shape: the 50px step target alone would ask
-        // for ~10^10 vertical lines. The cap must grow the step instead.
-        let cam = Camera { ox: 0.0, oy: 0.0, scale: 1e9 };
-        let sc = scene(&sample(), 800.0, 600.0, &VIEW_TOP, Some(&cam));
-        assert!(sc.grid.len() <= 2 * 500 + 2, "grid {}", sc.grid.len());
-        assert!(sc.labels.len() <= 2 * 500 + 2, "labels {}", sc.labels.len());
-        // tiny viewport on the same data: no panic, still bounded
-        let sc1 = scene(&sample(), 1.0, 1.0, &VIEW_TOP, Some(&cam));
-        assert!(sc1.grid.len() <= 2 * 500 + 2);
-        // zoom far out: step explodes instead of the count; axes are always drawn
-        let tiny = Camera { ox: 0.0, oy: 0.0, scale: 1e-9 };
-        let sc2 = scene(&sample(), 800.0, 600.0, &VIEW_TOP, Some(&tiny));
-        assert!(!sc2.grid.is_empty() && sc2.grid.len() <= 2 * 500 + 2, "grid {}", sc2.grid.len());
-    }
-
-    #[test]
-    fn normal_zoom_grid_is_unchanged() {
-        // the cap may only bite at extremes: at a fitted view the step stays
-        // the python 50px target (demo2 fits ~18 lines/axis into an 800px view)
-        let data = crate::gcode::parse_gcode(
-            &(concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/fixtures/").to_string() + "/demo2_expected.g1.ngc"))
-            .expect("parse golden");
-        let cam = fit(&data, &VIEW_TOP, 800.0, 600.0);
-        let sc = scene(&data, 800.0, 600.0, &VIEW_TOP, Some(&cam));
-        let lines: usize = sc.grid.iter().filter(|g| g.color == COLOR_GRID).count();
-        assert!(lines > 0 && lines < 100, "grid lines {}", lines);
-    }
 }
 
 // geometry checks run against the real golden G-code, not hand-made points
 #[cfg(test)]
 mod scene_tests {
     use super::*;
+
+    fn u32_at(b: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
+    }
 
     fn load(golden: &str) -> GcodeParsed {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/fixtures/").to_string() + golden;
@@ -393,29 +345,27 @@ mod scene_tests {
     #[test]
     fn topdown_golden_fits_inside_canvas() {
         let data = load("/sample_expected.g1.ngc");
-        let sc = scene(&data, 800.0, 600.0, &VIEW_TOP, None);
-        assert!(sc.lines.len() >= 2, "lines {}", sc.lines.len());
-        let n_pts: usize = sc.lines.iter().map(|l| l.points.len()).sum();
-        assert!(n_pts > 1000, "points {}", n_pts);
-        for line in &sc.lines {
-            for pt in &line.points {
-                assert!(pt[0] >= -1.0 && pt[0] <= 801.0, "x {}", pt[0]);
-                assert!(pt[1] >= -1.0 && pt[1] <= 601.0, "y {}", pt[1]);
+        let cam = fit(&data, &VIEW_TOP, 800.0, 600.0);
+        let mut n_pts = 0;
+        for (_, pts) in &data.groups {
+            for pt in pts {
+                let p = project(&cam, &VIEW_TOP, *pt);
+                assert!(p[0] >= -1.0 && p[0] <= 801.0, "x {}", p[0]);
+                assert!(p[1] >= -1.0 && p[1] <= 601.0, "y {}", p[1]);
+                n_pts += 1;
             }
         }
+        assert!(n_pts > 1000, "points {}", n_pts);
     }
 
     #[test]
-    fn arcs_golden_yields_arc_and_cut_polylines() {
-        // g1 golden: only rapid+cut; arcs golden adds arc groups
-        let g1 = scene(&load("/sample_expected.g1.ngc"), 800.0, 600.0, &VIEW_TOP, None);
-        let arcs = scene(&load("/sample_expected.arcs.ngc"), 800.0, 600.0, &VIEW_TOP, None);
-        let count = |v: &PreviewScene, color: &str| -> usize {
-            v.lines.iter().filter(|l| l.color == color).count()
-        };
-        assert_eq!(count(&g1, COLOR_ARC), 0, "g1 has no arcs");
-        assert!(count(&arcs, COLOR_ARC) > 0, "arcs file must produce arc polylines");
-        let n = |v: &PreviewScene| v.lines.iter().map(|l| l.points.len()).sum::<usize>();
-        assert!(n(&arcs) < n(&g1), "arc file should have far fewer points than the linearised one");
+    fn arcs_golden_yields_arc_vertices() {
+        // g1 golden: the arc range is empty; arcs golden populates it, and the
+        // arc file carries far fewer points than its linearised twin
+        let g1 = gl_stream(&load("/sample_expected.g1.ngc"));
+        let arcs = gl_stream(&load("/sample_expected.arcs.ngc"));
+        assert_eq!(u32_at(&g1, 100), 0, "g1 has no arc vertices");
+        assert!(u32_at(&arcs, 100) > 0, "arcs file must produce arc vertices");
+        assert!(arcs.len() < g1.len());
     }
 }

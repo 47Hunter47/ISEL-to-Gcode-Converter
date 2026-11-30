@@ -1,7 +1,7 @@
 // Typed wrappers over every invoke of the Rust command layer. Argument object
 // keys are camelCase: tauri maps them to the snake_case command parameters.
 import { invoke } from "@tauri-apps/api/core";
-import type { CornerParams, DoneMsg, FailedMsg, GcodeSummary, LogMsg, PreviewReq, PreviewScene, ProgressMsg } from "./types";
+import type { Camera, CornerParams, DoneMsg, FailedMsg, FitReq, GcodeSummary, LogMsg, ProgressMsg } from "./types";
 
 export const api = {
   checkInput: (path: string) => invoke<void>("check_input", { path }),
@@ -14,7 +14,9 @@ export const api = {
   getCornerDefaults: () => invoke<CornerParams>("get_corner_defaults"),
   openPreview: (path: string) => invoke<string | null>("open_preview_window", { path }),
   previewStats: (path: string) => invoke<GcodeSummary>("preview_stats", { path }),
-  previewScene: (req: PreviewReq) => invoke<PreviewScene>("preview_view", { req }),
+  // raw f32 bytes: @tauri-apps/api delivers raw response bodies as ArrayBuffer
+  previewData: (path: string) => invoke<ArrayBuffer>("preview_data", { path }),
+  previewFit: (req: FitReq) => invoke<Camera>("preview_fit", { req }),
 };
 
 export type { DoneMsg, FailedMsg, LogMsg, ProgressMsg };
