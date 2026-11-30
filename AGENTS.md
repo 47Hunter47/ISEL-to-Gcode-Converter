@@ -2,14 +2,16 @@
 
 Converts ISEL/CAM programs into the G-code that cnc milling machines read.
 Status, open work, bug history and test results are NOT kept here — they live in the
-This file is the rule book only.
+project owner's Obsidian note (`Projeler/ISEL_to_Gcode`). This file is the rule book only.
 
 The repository is public: documentation, comments, commit messages and release notes are
 written in English.
 
 ## What lives where
 - `src-tauri/` is the whole Rust program: library + one executable, `ISEL_to_Gcode`.
-  `src/convert.rs` conversion, `src/corner.rs` optional corner feed reduction (read-only
+  `src/convert.rs` conversion, `src/fanuc.rs` Fanuc-dialect detection and rewrite into
+  ISEL lines before conversion (its F->VEL multiplier mirrors convert's divisor),
+  `src/corner.rs` corner feed reduction (read-only
   geometry analysis), `src/gcode.rs` G-code parser for the preview, `src/preview.rs` the
   preview camera math + the GL payload builder (egui-free, testable without a window),
   `src/commands.rs` the Tauri
@@ -25,7 +27,7 @@ written in English.
   `git show 9b1fa1d^:isel_to_gcode_gui.py`.
 
 ## Commands
-- Local build/test: `export PATH="$HOME/tools/w64devkit/bin:$PATH`;
+- Local build/test: `export PATH="$HOME/tools/w64devkit/bin:$PATH"`;
   `npm install && npm run build` (dist/ must exist before the cargo steps), then
   `cd src-tauri && cargo test && cargo build --release`.
 - Windows GNU only. Keep `-C link-self-contained=yes` in `src-tauri/.cargo/config.toml`.
@@ -46,6 +48,9 @@ written in English.
 
 ## Do
 - Keep the output byte-for-byte identical to `tests/fixtures/*expected*`.
+- User-editable numbers (the VEL->F divisor, corner parameters) keep their defaults on the
+  Rust side (`Default` impls, `get_*_default` commands) and the UI is seeded from them;
+  never restate a default in TS.
 - Preserve the reference program's quirks (for example printing negative zero as
   `-0.000`); matching the reference beats being pretty.
 - Run conversion and shell dialogs inside async Tauri commands (they execute on tauri's

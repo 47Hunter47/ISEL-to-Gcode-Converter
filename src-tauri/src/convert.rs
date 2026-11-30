@@ -234,6 +234,9 @@ pub struct Conv {
     /// Feed value last written to the file (as printed), so a reduced feed is
     /// restored with one F line and never re-issued unchanged.
     active_f: Option<String>,
+    /// A G53 machine-coordinate move left the work position unknown: the next
+    /// move's start point (and so its length) is not known.
+    unknown_pos: bool,
 }
 
 impl Conv {
@@ -251,6 +254,7 @@ impl Conv {
             arc_fit_skipped: 0,
             corner_factors: None,
             active_f: None,
+            unknown_pos: false,
         }
     }
 
@@ -504,6 +508,29 @@ pub fn convert_file(
     log: &mut dyn FnMut(&str),
     progress: &mut Option<Box<dyn FnMut(f64, &str)>>,
 ) -> Result<f64, String> {
+    convert_file_with_ratio(in_path, out_path, use_arc, corner, None, log, progress)
+}
+
+/// The same conversion with the VEL->F divisor overridden by the Variables
+/// page. A non-finite or out-of-range value warns and falls back to `VEL_RATIO`,
+/// so the CLI (which passes `None`) and the golden files are unaffected.
+pub fn convert_file_with_ratio(
+    in_path: &str,
+    out_path: &str,
+    use_arc: bool,
+    corner: Option<&crate::corner::CornerParams>,
+    vel_ratio: Option<f64>,
+    log: &mut dyn FnMut(&str),
+    progress: &mut Option<Box<dyn FnMut(f64, &str)>>,
+) -> Result<f64, String> {
+    let ratio = match vel_ratio {
+        None => VEL_RATIO,
+        Some(r) if r.is_finite() && (0.01..=1_000_000.0).contains(&r) => r,
+        Some(r) => {
+            log(&format!("Warning: VEL ratio {r} is unusable, using {:.4}", VEL_RATIO));
+            VEL_RATIO
+        }
+    };
     let bytes = match std::fs::read(in_path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -518,7 +545,7 @@ pub fn convert_file(
     // commands here so the loop below never sees a G-code line. ISEL input
     // (any file with an engine command word) is untouched.
     let text = if crate::fanuc::looks_like_fanuc(&text) {
-        let rewritten = crate::fanuc::rewrite_to_isel(&text)?;
+        let rewritten = crate::fanuc::rewrite_to_isel_with_ratio(&text, ratio)?;
         log("Fanuc-format input: rewritten to ISEL commands");
         rewritten
     } else {
@@ -598,21 +625,49 @@ pub fn convert_file(
         }
 
         let mut batch: Vec<String> = vec![];
-        if line.starts_with("SPINDLE CW") {
+        if line.starts_with("SPINDLE CW") || line.starts_with("SPINDLE CCW") {
             batch.extend(c.flush_moveabs_buffer(log));
+            // M03/M04 carry the direction the source programmed: dropping it
+            // would reverse a left-hand cutter or a tapping direction.
+            let ccw = line.starts_with("SPINDLE CCW");
+            let dir = if ccw { "M04" } else { "M03" };
+            let note = if ccw { " (CCW)" } else { "" };
             match re(r"RPM(\d+)").captures(line) {
                 Some(cap) => {
                     let rpm = &cap[1];
                     if c.pending_spindle.is_none() {
-                        c.pending_spindle = Some(format!("S{} M03", rpm));
-                        log(&format!("Spindle: {} RPM (deferred until first Z retract)", rpm));
+                        c.pending_spindle = Some(format!("S{} {}", rpm, dir));
+                        log(&format!("Spindle: {} RPM{} (deferred until first Z retract)", rpm, note));
                     } else {
-                        batch.push(c.nline() + &format!("S{} M03", rpm));
-                        log(&format!("Spindle: {} RPM", rpm));
+                        batch.push(c.nline() + &format!("S{} {}", rpm, dir));
+                        log(&format!("Spindle: {} RPM{}", rpm, note));
                     }
                 }
                 None => log(&format!("Warning: Could not parse RPM from: {}", line)),
             }
+        } else if line.starts_with("SPINDLE STOP") {
+            batch.extend(c.flush_moveabs_buffer(log));
+            batch.extend(c.flush_spindle());
+            batch.push(c.nline() + "M05");
+            log("Spindle: stop");
+        } else if let Some(code) = line.strip_prefix('@') {
+            // A source G/M command the ISEL stream cannot carry (G43/G49, G53,
+            // G54-G59.9, Tn M06, M00/M01, M07-M09, M32/M64/M65): written with an
+            // N number, in source order, exactly as the post programmed it.
+            batch.extend(c.flush_moveabs_buffer(log));
+            // The first spindle start is deliberately held back to the first Z
+            // retract; a tool change or a program stop must not jump ahead of it.
+            if code.starts_with('T') || code.starts_with("M00") || code.starts_with("M01") {
+                batch.extend(c.flush_spindle());
+            }
+            if let Some(rest) = code.strip_prefix("G53") {
+                c.unknown_pos = true;
+                log(&format!(
+                    "Warning: machine-coordinate move [G53{}]: its travel is not in the time estimate, and neither is the move that starts from it",
+                    rest
+                ));
+            }
+            batch.push(c.nline() + code);
         } else if line.starts_with("FASTABS") {
             batch.extend(c.flush_moveabs_buffer(log));
             let cc = parse_coord(line, &['X', 'Y', 'Z']);
@@ -644,7 +699,10 @@ pub fn convert_file(
             let d = ((lx - c.last_pos.x).powi(2) + (ly - c.last_pos.y).powi(2)
                 + (lz - c.last_pos.z).powi(2))
             .sqrt();
-            if d > 0.0 {
+            // After a G53 the previous position is a machine point, so this
+            // move's length is not known and is left out of the estimate.
+            let known = !std::mem::take(&mut c.unknown_pos);
+            if d > 0.0 && known {
                 c.total_time_min += d / RAPID_FEED;
             }
             c.last_pos = Pos { x: lx, y: ly, z: lz };
@@ -740,7 +798,7 @@ pub fn convert_file(
             batch.extend(c.flush_spindle());
             match re(r"VEL\s*(\d+(?:\.\d+)?)").captures(line) {
                 Some(cap) => {
-                    let f = cap[1].parse::<f64>().unwrap_or(0.0) / VEL_RATIO;
+                    let f = cap[1].parse::<f64>().unwrap_or(0.0) / ratio;
                     c.current_feed = Some(f);
                     c.active_f = Some(format!("{:.0}", f));
                     batch.push(c.nline() + &format!("F{:.0}", f));

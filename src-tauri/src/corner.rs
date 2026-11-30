@@ -37,6 +37,10 @@ const MIN_REDUCTION: f64 = 0.01;
 /// noise floor for classification — not as a claim about machine resolution.
 /// Used for the analysis only — the emitted coordinates are untouched.
 const SNAP_MM: f64 = 0.01;
+/// The move that parks the tool over a dive point runs at half feed: a pass
+/// must not enter a Z plunge at full speed. Only that one line; the dive
+/// itself stays at the plunge feed the converter times in 3D.
+const PLUNGE_PRE_FEED: f64 = 0.5;
 
 /// The tunable policy of corner feed reduction: every number that used to be a
 /// `const` in this file. They are policy, not physics — the defaults are what
@@ -69,7 +73,7 @@ pub struct CornerParams {
     /// feed follows `sqrt(r / arc_full_radius_mm)`. The square root is the
     /// shape of an acceleration limit (v = sqrt(a·r)) but the machine's
     /// acceleration is unknown, so this radius is a policy value, not a machine
-    /// parameter. It makes a tight rounded U-turn slow (r=0.6 mm -> 27 %) and a
+    /// parameter. It makes a tight rounded U-turn slow (r=0.6 mm -> 25 %) and a
     /// broad one keep speed (r=50 mm -> 100 %).
     pub arc_full_radius_mm: f64,
     /// Angle profile: (turn degrees, feed factor) stops, linearly interpolated
@@ -85,7 +89,7 @@ impl Default for CornerParams {
             spike_ratio: 1.7,
             ramp_max_seg_mm: 4.0,
             ramp_mix: 0.5,
-            arc_full_radius_mm: 8.0,
+            arc_full_radius_mm: 15.0,
             profile: PROFILE.to_vec(),
         }
     }
@@ -542,11 +546,33 @@ pub fn analyze_with(text: &str, params: &CornerParams) -> CornerPlan {
                 && (xy_step >= p.window_mm || (z_to - last_z).abs() * 2.0 <= xy_step)
             {
                 group.push(last, target, processed);
-            } else if cc.contains_key(&'Z') {
+            } else if cc.contains_key(&'Z') && (z_to - last_z).abs() > TOL_MM {
                 // X/Y repeated with only Z moving: that is a plunge, not a zero
                 // length cut. It must never inherit a corner feed (the converter
-                // times it in 3D), so the run ends here.
+                // times it in 3D), so the run ends here. An unchanged Z word is
+                // not a plunge: the same position written twice must not break
+                // the run (the segment it would add is zero length anyway).
+                // A downward plunge on a line that moves nothing but Z also
+                // halves the feed of the move that parks the tool over the dive
+                // point: the machine must not enter a new depth at full cutting
+                // speed. Only that one line. A jog carries XY motion and is a
+                // step-over, not a dive; a retract (Z up) or a level change at
+                // a rapid (FASTABS reopens the run with no prior line) never
+                // triggers it.
+                let diving = xy_step <= TOL_MM && z_to - last_z < 0.0;
+                let park_line = group.lines.last().copied();
                 group.flush(&mut plan, &p);
+                if diving {
+                    if let Some(line) = park_line {
+                        let f = plan
+                            .factors
+                            .get(&line)
+                            .copied()
+                            .unwrap_or(1.0)
+                            .min(PLUNGE_PRE_FEED);
+                        plan.factors.insert(line, f);
+                    }
+                }
             }
             // A duplicate point with no Z change is neither: it is skipped and the
             // run continues, so it cannot break a corner in two.
@@ -577,7 +603,7 @@ pub fn analyze_with(text: &str, params: &CornerParams) -> CornerPlan {
                 }
             }
             last = end;
-        } else if line.starts_with("SPINDLE CW") {
+        } else if line.starts_with("SPINDLE ") {
             group.flush(&mut plan, &p);
         } else if line.starts_with("VEL") {
             // VEL deliberately does not split: the factors are relative to whatever

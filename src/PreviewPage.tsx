@@ -277,15 +277,24 @@ export default function PreviewPage() {
 
   // the server owns the fit formula (preview.rs, pinned by its tests); the
   // front end only asks for the camera that frames the current view.
+  // One latest-wins counter for every fit request — the initial fit in load()
+  // shares it, so a slow first answer can never overwrite a newer resize, Fit,
+  // ISO or orbit result.
   const requestFit = useCallback(() => {
     const L = live;
     const seq = ++L.fitSeq;
     const v = { ...L.view };
     const p = L.path;
+    const w = Math.max(1, Math.round(L.w));
+    const h = Math.max(1, Math.round(L.h));
     api
-      .previewFit({ path: p, width: Math.max(1, Math.round(L.w)), height: Math.max(1, Math.round(L.h)), view: v })
+      .previewFit({ path: p, width: w, height: h, view: v })
       .then((cam) => {
         if (L.fitSeq !== seq || L.path !== p) return;
+        if (w !== Math.max(1, Math.round(L.w)) || h !== Math.max(1, Math.round(L.h))) {
+          requestFit(); // resized while the answer was in flight: fit the new box
+          return;
+        }
         // a camera answers the view it was asked for; if orbit moved during
         // the flight, ask again rather than roll the framing back
         if (L.view.yaw_deg !== v.yaw_deg || L.view.tilt_deg !== v.tilt_deg) {
@@ -324,13 +333,20 @@ export default function PreviewPage() {
           L.bounds = sum.bounds;
           setStats(sum);
           setColors(payload.colors);
-          const cam = await api.previewFit({
-            path: p,
-            width: Math.max(1, Math.round(L.w)),
-            height: Math.max(1, Math.round(L.h)),
-            view: L.view,
-          });
+          // The initial fit goes through the same latest-wins counter as every
+          // other: a resize, Fit, ISO or orbit that happens while this answer is
+          // in flight owns the camera, and this stale one is dropped.
+          const fitSeq = ++L.fitSeq;
+          const fw = Math.max(1, Math.round(L.w));
+          const fh = Math.max(1, Math.round(L.h));
+          const cam = await api.previewFit({ path: p, width: fw, height: fh, view: L.view });
           if (L.loadSeq !== seq || L.path !== p) return;
+          if (L.fitSeq !== fitSeq) {
+            // a newer fit owns the camera; the scene itself is ready
+            setLoading(false);
+            schedulePaint();
+            return;
+          }
           L.cam = cam;
           rebuildGrid();
           setLoading(false);

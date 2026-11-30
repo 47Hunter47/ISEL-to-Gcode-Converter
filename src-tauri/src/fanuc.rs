@@ -1,19 +1,30 @@
 // Fanuc-dialect G-code input (e.g. a SolidWorks CAM export): rewrite program lines
 // into the equivalent ISEL NCP commands, then hand them to the untouched converter
-// engine. This module never emits G-code and never changes geometry: it maps words
-// only — modal motion, modal axis omission, inline modal F, R/I-J arcs.
+// engine. This module never emits coordinates the source did not program: it maps
+// words only — modal motion, modal axis omission, inline modal F, R/I-J arcs.
 //
-// The dialect subset is what a real export contains (measured on a customer file:
-// absolute mm (G90/G21), modal motion G00-G03 with address omission on ~99% of
-// lines, inline modal feed, arcs as incremental I/J or R with negative R for
-// major arcs, S+M03 spindle, T..M06 with a Z-bearing G43 line, G91 G28 homing
-// blocks skipped, M02/M30 end the program). Everything that would silently change
-// geometry or units is a loud error naming the line, never a guess:
-// G20 inch, G18/G19 planes, G41/G42 compensation, G73/G81-G89 cycles, bare G91,
-// G92, G04 dwell, M04, unknown G words.
+// The target controller is Logosol CNC, so its documented G/M behaviour decides
+// what may be rewritten and what must survive as a G-code block of its own:
 //
-// shortcut: one spindle, XY plane, mm; upgrade to per-operation state when a real
-// multi-spindle or inch export appears.
+//   1. Translated into ISEL: G0/G1 motion, G2/G3 arcs (constant Z), F,
+//      M03/M04/M05 spindle (RPM and order preserved), M02/M30 program end
+//      (the engine's own M05/M30 footer).
+//   2. Passed through verbatim (`@` lines, emitted with an N number in source
+//      order): G43/G49 with H, G53 (one block, machine coordinates), G54-G59.9,
+//      Tn M06, M00/M01, M07/M08/M09, M32/M64/M65 with P.
+//   3. Rejected with the source line and the exact block: anything whose meaning
+//      the converter cannot preserve — G18/G19 planes, G20 inch, G26/G27 RTCP,
+//      G38.2 probing, G41/G42 cutter compensation, G61/G64, G73/G81-G89 cycles,
+//      G91, G92/G92.x, G93, G95, G04, G10, G98/G99, M97/M98/M99 subprograms,
+//      helical arcs, unknown G/M words and unknown letters.
+//
+// A home run (G28/G30) is never part of the output program: before the first
+// cutting move and after the last one it is dropped, and between cutting moves it
+// is an error, because the converter cannot place a machine home move inside its
+// absolute work-coordinate stream.
+//
+// shortcut: one spindle, XY plane, mm, absolute only; upgrade to per-operation
+// state when a real multi-spindle, inch or incremental export appears.
 
 enum Modal {
     None,
@@ -180,9 +191,45 @@ fn axis_word(out: &mut String, letter: char, v_mm: f64) {
     out.push_str(&format!(" {}{:.0}", letter, (v_mm * 1000.0).round()));
 }
 
+/// A pass-through block: `@` marks a G-code line the engine writes verbatim with
+/// an N number. Used for commands whose Logosol meaning the ISEL stream cannot
+/// carry; the numbers stay in mm, exactly as the post programmed them.
+fn pass(out: &mut Vec<String>, code: &str) {
+    out.push(format!("@{}", code));
+}
+
+fn mm_word(out: &mut String, letter: char, v: f64) {
+    out.push_str(&format!(" {}{:.3}", letter, v));
+}
+
+/// Tool slots and output numbers are whole numbers in the controller's tables.
+fn whole(v: f64) -> Option<i64> {
+    if v.fract() == 0.0 && v >= 0.0 {
+        Some(v as i64)
+    } else {
+        None
+    }
+}
+
+/// G54 prints as "G54", G59.1 as "G59.1".
+fn g_label(g: f64) -> String {
+    if g.fract() == 0.0 {
+        format!("{}", g as i64)
+    } else {
+        format!("{}", g)
+    }
+}
+
 /// Rewrite a Fanuc-dialect program into ISEL command lines ("\n"-joined), the
-/// exact lines the engine then converts. Errors name the 1-based source line.
+/// exact lines the engine then converts, plus `@`-marked pass-through blocks.
+/// Errors name the 1-based source line and quote the block.
 pub fn rewrite_to_isel(text: &str) -> Result<String, String> {
+    rewrite_to_isel_with_ratio(text, crate::convert::VEL_RATIO)
+}
+
+/// Same rewrite with the F->VEL multiplier set to the divisor the engine
+/// divides by (the Variables page), so a round-tripped F lands on the same feed.
+pub fn rewrite_to_isel_with_ratio(text: &str, vel_ratio: f64) -> Result<String, String> {
     let mut out: Vec<String> = vec![];
     let (mut x, mut y, mut z) = (0f64, 0f64, 0f64);
     let mut feed: Option<f64> = None;
@@ -192,6 +239,19 @@ pub fn rewrite_to_isel(text: &str) -> Result<String, String> {
     let mut last_style_ij = true;
     let mut abs_ij = false; // G90.1 makes I/J an absolute center instead
     let mut last_rpm: Option<f64> = None;
+    // A cutting move has been emitted: a home run from here on is either the
+    // program's last block or a mid-program one.
+    let mut cut_seen = false;
+    // A home run seen after cutting started. Any later cutting move makes it a
+    // mid-program home run, which the converter cannot place; at the program's
+    // end it is dropped.
+    let mut pending_home: Option<(usize, String)> = None;
+    // A G53 machine-coordinate move leaves the work position unknown until the
+    // next translated move: an arc cannot resolve its start point from it.
+    let mut pos_unknown = false;
+    // A T word on a block of its own (Fanuc's preselect) waits for the M6 that
+    // spends it; a selection that never reaches an M6 is an error at the end.
+    let mut pending_tool: Option<(f64, usize)> = None;
 
     for (idx, raw) in text.lines().enumerate() {
         let line_no = idx + 1;
@@ -205,16 +265,33 @@ pub fn rewrite_to_isel(text: &str) -> Result<String, String> {
         let w = words(&line);
         let err = |m: String| format!("Fanuc line {}: {} [{}]", line_no, m, line.trim());
 
-        // Pre-scan: a homing return (G28/G30) drops the whole line — the G91 that
-        // posts put on the same line must not reach its error arm first.
+        // Pre-scan: a homing return (G28/G30) is not a word the loop may read —
+        // the G91 a post puts on the same line must not reach its error arm, and
+        // the block's axes are homing targets, not part geometry.
         if w.iter().any(|(l, v)| *l == 'G' && (*v == 28.0 || *v == 30.0)) {
+            if cut_seen && pending_home.is_none() {
+                pending_home = Some((line_no, line.clone()));
+            }
             continue;
         }
+
         let (mut gx, mut gy, mut gz) = (None, None, None);
         let (mut gi, mut gj, mut gr, mut gf) = (None, None, None, None);
-        // S is read before the word loop: "M03 S1200" must behave like "S1200 M03".
-        let spindle_rpm = w.iter().find(|(l, _)| *l == 'S').map(|(_, v)| *v);
+        let mut gh: Option<f64> = None;
+        let mut g43 = false;
+        let mut g49 = false;
+        let mut g5x: Option<f64> = None;
+        let mut g53 = false;
         let mut program_end = false;
+        // M words land here in source order; the engine writes them after the
+        // block's motion, so "G1 X5 M08" keeps its order.
+        let mut aux: Vec<String> = vec![];
+        let mut saw_m6 = false;
+        // S, T and P are read before the word loop: "M03 S1200" must behave like
+        // "S1200 M03", and "M06 T1" like "T1 M06".
+        let spindle_rpm = w.iter().find(|(l, _)| *l == 'S').map(|(_, v)| *v);
+        let tool = w.iter().find(|(l, _)| *l == 'T').map(|(_, v)| *v);
+        let p_word = w.iter().find(|(l, _)| *l == 'P').map(|(_, v)| *v);
         for (letter, v) in &w {
             match letter {
                 'X' => gx = Some(*v),
@@ -224,57 +301,164 @@ pub fn rewrite_to_isel(text: &str) -> Result<String, String> {
                 'J' => gj = Some(*v),
                 'R' => gr = Some(*v),
                 'F' => gf = Some(*v),
-                'S' => {}
-                'M' => match *v as u32 {
-                    3 => {
-                        let rpm = spindle_rpm.or(last_rpm).ok_or_else(|| err("M03 without an S word".to_string()))?;
-                        out.push(format!("SPINDLE CW RPM{:.0}", rpm));
+                'S' | 'T' | 'P' => {} // consumed with their M word
+                'H' => gh = Some(*v), // consumed by G43
+                'M' => {
+                    let m = whole(*v).ok_or_else(|| err(format!("M{} is not a whole number", v)))?;
+                    match m {
+                        0 => aux.push("@M00".to_string()),
+                        1 => aux.push("@M01".to_string()),
+                        2 | 30 => program_end = true,
+                        3 | 4 => {
+                            let rpm = spindle_rpm
+                                .or(last_rpm)
+                                .ok_or_else(|| err(format!("M{} without an S word", m)))?;
+                            // RPM and direction stay as programmed; the engine
+                            // holds the very first start back to the first Z
+                            // retract, which is the python reference's rule.
+                            let dir = if m == 3 { "CW" } else { "CCW" };
+                            aux.push(format!("SPINDLE {} RPM{:.0}", dir, rpm));
+                        }
+                        5 => aux.push("SPINDLE STOP".to_string()),
+                        6 => {
+                            // "M06 T1" and a post that writes "T1" then "M06" on
+                            // the next block both reach the documented M6 Tn form.
+                            let t = tool.or(pending_tool.map(|(v, _)| v));
+                            let n = t
+                                .and_then(whole)
+                                .ok_or_else(|| err("M6 tool change without a T word".to_string()))?;
+                            // The machine's own tool table must hold this slot
+                            // with its Get/Put sequence; nothing is invented here.
+                            aux.push(format!("@T{} M06", n));
+                            saw_m6 = true;
+                            pending_tool = None;
+                        }
+                        7 => aux.push("@M07".to_string()),
+                        8 => aux.push("@M08".to_string()),
+                        9 => aux.push("@M09".to_string()),
+                        32 | 64 | 65 => {
+                            let name = if m == 32 { "M32" } else if m == 64 { "M64" } else { "M65" };
+                            let p = p_word.ok_or_else(|| err(format!("{} needs a P word", name)))?;
+                            let n = whole(p)
+                                .ok_or_else(|| err(format!("{} P{} is not an output/parameter number", name, p)))?;
+                            aux.push(format!("@{} P{}", name, n));
+                        }
+                        97 | 98 | 99 => {
+                            return Err(err(format!(
+                                "M{} subprogram call: the converter cannot verify that the subprogram exists on the controller (C:\\MCTL\\PARAMS); remove it from the post",
+                                m
+                            )));
+                        }
+                        other => return Err(err(format!("M{} is not supported by the converter", other))),
                     }
-                    4 => return Err(err("M04 spindle CCW: only CW spindle is supported".to_string())),
-                    2 | 30 => program_end = true,
-                    _ => {} // M00/M01/M05/M06/M08/M09 and unknown M words carry no geometry
-                },
+                }
                 'G' => {
                     let g = *v;
-                    // Homing returns are machine moves, not part geometry: a line
-                    // with G28/G30 is dropped whole (it may carry G91 + X0 Y0 Z0).
-                    if g == 28.0 || g == 30.0 {
-                        continue;
-                    }
                     match g {
                         0.0 => modal = Modal::Rapid,
                         1.0 => modal = Modal::Cut,
                         2.0 => modal = Modal::Cw,
                         3.0 => modal = Modal::Ccw,
-                        // state words the engine header already sets, or that mean
-                        // "as produced": nothing to rewrite.
-                        17.0 | 21.0 | 40.0 | 43.0 | 44.0 | 49.0 | 53.0 | 61.0 | 63.0
-                        | 64.0 | 80.0 | 90.0 | 94.0 => {}
-                        54.0..=59.0 => {} // work offsets: the part program is at zero
+                        // G80 cancels modal motion: a bare coordinate after it has
+                        // no motion mode, which is an error, not a guess.
+                        80.0 => modal = Modal::None,
+                        // state the engine header already sets, or that means
+                        // "as produced": nothing to rewrite. G40 cancels a
+                        // compensation this converter never applies.
+                        17.0 | 21.0 | 40.0 | 90.0 | 94.0 => {}
+                        43.0 => g43 = true,
+                        49.0 => g49 = true,
+                        53.0 => g53 = true,
+                        54.0..=59.9 => g5x = Some(g),
                         90.1 => abs_ij = true,
                         91.1 => abs_ij = false,
                         20.0 => return Err(err("G20 inch programming: export in mm".to_string())),
-                        18.0 | 19.0 => return Err(err("G18/G19 interpolation plane: the converter is XY-only".to_string())),
-                        41.0 | 42.0 => return Err(err("cutter compensation (G41/G42): bake the offset into the toolpath".to_string())),
-                        73.0 | 81.0..=89.0 => return Err(err("canned drilling cycle: turn cycles off in the post".to_string())),
+                        18.0 | 19.0 => {
+                            return Err(err("G18/G19 interpolation plane: the converter is XY-only".to_string()));
+                        }
+                        26.0 | 27.0 => {
+                            return Err(err(
+                                "G26/G27 RTCP tool-length compensation: it depends on the machine's rotary-axis calibration, which the converter cannot verify"
+                                    .to_string(),
+                            ));
+                        }
+                        38.2 => {
+                            return Err(err("G38.2 probing: the converter cannot preserve a probe cycle".to_string()));
+                        }
+                        41.0 | 42.0 => {
+                            return Err(err(
+                                "cutter compensation (G41/G42): it changes the cutter path, which the converter cannot model; bake the offset into the toolpath"
+                                    .to_string(),
+                            ));
+                        }
+                        61.0 | 64.0 => {
+                            return Err(err(format!(
+                                "G{} exact-stop/continuous mode is not documented by the Logosol manual; remove it from the post",
+                                g_label(g)
+                            )));
+                        }
+                        73.0 | 81.0..=89.0 => {
+                            return Err(err("canned drilling cycle: turn cycles off in the post".to_string()));
+                        }
                         91.0 => return Err(err("incremental programming (G91): export absolute".to_string())),
-                        92.0 => return Err(err("G92 work offset shift is not supported".to_string())),
-                        4.0 => return Err(err("G04 dwell is not supported".to_string())),
-                        10.0 => return Err(err("G10 is not supported".to_string())),
+                        92.0..=92.3 => {
+                            return Err(err(format!(
+                                "G{} coordinate offset/shift is not supported by the converter",
+                                g_label(g)
+                            )));
+                        }
+                        93.0 => return Err(err("G93 inverse-time feed: export feed per minute (G94)".to_string())),
                         95.0 => return Err(err("G95 feed per revolution: export feed per minute".to_string())),
-                        _ => return Err(err(format!("G{:?} is not supported", g))),
+                        98.0 | 99.0 => {
+                            return Err(err(
+                                "G98/G99 canned-cycle retract level: cycles are not supported by the converter"
+                                    .to_string(),
+                            ));
+                        }
+                        10.0 => {
+                            return Err(err("G10 work-offset setting is not supported by the converter".to_string()));
+                        }
+                        _ => return Err(err(format!("G{} is not supported by the converter", g_label(g)))),
                     }
                 }
-                // Tool/housings/rotary words: T..M06 changes a tool the converter
-                // does not model; H/D/P/Q/L are word arguments; A/B/C would mean
-                // a rotary axis the geometry model cannot take.
-                'T' | 'H' | 'D' | 'P' | 'Q' | 'L' | 'W' | 'K' | 'U' | 'V' | 'N' | 'E' => {}
+                'N' => {} // line number
+                'K' => {
+                    // K is an arc center offset off the XY plane (G18/G19), which
+                    // this converter refuses; K0 is the posts' harmless filler.
+                    if *v != 0.0 {
+                        return Err(err("K arc center offset: only the XY plane is supported".to_string()));
+                    }
+                }
+                'D' => {
+                    return Err(err(
+                        "D word (cutter radius for G41/G42) cannot be preserved: cutter compensation is not supported"
+                            .to_string(),
+                    ));
+                }
+                'Q' | 'L' | 'U' | 'V' | 'W' | 'E' => {
+                    return Err(err(format!("{} word is not supported by the converter", letter)));
+                }
                 'A' | 'B' | 'C' => return Err(err(format!("{} rotary-axis word: 3-axis output only", letter))),
-                _ => {}
+                _ => return Err(err(format!("{} is not a known word", letter))),
             }
         }
         if spindle_rpm.is_some() {
             last_rpm = spindle_rpm;
+        }
+        // A T word on a block of its own selects the tool the next M6 changes
+        // to; the documented change form is still the M6 block it feeds.
+        if let Some(t) = tool {
+            if !saw_m6 {
+                if whole(t).is_none() {
+                    return Err(err(format!("T{} is not a tool number", t)));
+                }
+                if pending_tool.replace((t, line_no)).is_some() {
+                    return Err(err("a second T word before M6: the machine must first change to the pending tool".to_string()));
+                }
+            }
+        }
+        if gh.is_some() && !g43 {
+            return Err(err("H word without G43: the tool-length offset it names would be dropped".to_string()));
         }
 
         // Feed first: a changed F becomes a VEL line before the move of this block
@@ -282,7 +466,7 @@ pub fn rewrite_to_isel(text: &str) -> Result<String, String> {
         // F through the engine's division.
         if let Some(f) = gf {
             if Some(f) != feed {
-                out.push(format!("VEL {:.4}", f * crate::convert::VEL_RATIO));
+                out.push(format!("VEL {:.4}", f * vel_ratio));
                 feed = Some(f);
             }
         }
@@ -294,87 +478,169 @@ pub fn rewrite_to_isel(text: &str) -> Result<String, String> {
             return Err(err("partial I/J arc pair".to_string()));
         }
         let arc_words = gi.is_some() || gr.is_some();
-        match modal {
-            Modal::Rapid if moved => {
-                let mut l = String::from("FASTABS");
-                if let Some(v) = gx {
-                    axis_word(&mut l, 'X', v);
-                    x = v;
-                }
-                if let Some(v) = gy {
-                    axis_word(&mut l, 'Y', v);
-                    y = v;
-                }
-                if let Some(v) = gz {
-                    axis_word(&mut l, 'Z', v);
-                    z = v;
-                }
-                out.push(l);
+        let cutting = moved || (arc_words && matches!(modal, Modal::Cw | Modal::Ccw));
+        // A cutting move after a home run makes that home run mid-program.
+        if cutting && matches!(modal, Modal::Cut | Modal::Cw | Modal::Ccw) {
+            if let Some((home_line, home_text)) = pending_home.take() {
+                return Err(format!(
+                    "Fanuc line {}: G28/G30 machine home run sits between cutting moves and cannot be preserved [{}]",
+                    home_line, home_text
+                ));
             }
-            Modal::Cut if moved => {
-                let mut l = String::from("MOVEABS");
-                if let Some(v) = gx {
-                    axis_word(&mut l, 'X', v);
-                    x = v;
-                }
-                if let Some(v) = gy {
-                    axis_word(&mut l, 'Y', v);
-                    y = v;
-                }
-                if let Some(v) = gz {
-                    axis_word(&mut l, 'Z', v);
-                    z = v;
-                }
-                out.push(l);
-            }
-            Modal::Cw | Modal::Ccw if moved || arc_words => {
-                let cw = matches!(modal, Modal::Cw);
-                let (ex, ey) = (gx.unwrap_or(x), gy.unwrap_or(y));
-                let center = if let Some(r) = gr {
-                    last_r = Some(r);
-                    last_style_ij = false;
-                    arc_center(x, y, ex, ey, r, cw).ok_or_else(|| err("R arc: no center fits (zero chord or R below half the chord)".to_string()))?
-                } else if gi.is_some() {
-                    last_style_ij = true;
-                    let (di, dj) = if abs_ij {
-                        (gi.unwrap() - x, gj.unwrap() - y)
-                    } else {
-                        (gi.unwrap(), gj.unwrap())
-                    };
-                    last_ij = (di, dj);
-                    (x + di, y + dj)
-                } else if last_style_ij || last_r.is_none() {
-                    // modal arc repeat: Fanuc reuses the previous center vector,
-                    // an omitted endpoint means a full circle back to start
-                    (x + last_ij.0, y + last_ij.1)
-                } else {
-                    // modal repeat after an R arc: Fanuc repeats the R word
-                    arc_center(x, y, ex, ey, last_r.unwrap(), cw).ok_or_else(|| err("modal R arc: no center fits".to_string()))?
-                };
-                let mut l = String::from(if cw { "CWABS" } else { "CCWABS" });
-                axis_word(&mut l, 'X', ex);
-                axis_word(&mut l, 'Y', ey);
-                if let Some(v) = gz {
-                    axis_word(&mut l, 'Z', v);
-                }
-                axis_word(&mut l, 'I', center.0);
-                axis_word(&mut l, 'J', center.1);
-                out.push(l);
-                x = ex;
-                y = ey;
-                if let Some(v) = gz {
-                    z = v;
-                }
-            }
-            Modal::None if moved => return Err(err("coordinates before any motion command".to_string())),
-            _ => {}
         }
+
+        // State words the ISEL stream cannot express go out in front of the
+        // block's motion, so the offset/reference is in force when it runs.
+        if let Some(g) = g5x {
+            pass(&mut out, &format!("G{}", g_label(g)));
+        }
+        if g43 {
+            let h = gh.ok_or_else(|| err("G43 without an H word: the tool-length offset cannot be guessed".to_string()))?;
+            let n = whole(h).ok_or_else(|| err(format!("H{} is not a tool number", h)))?;
+            if n == 0 {
+                return Err(err("G43 H0: no tool is named, so no offset can be applied".to_string()));
+            }
+            pass(&mut out, &format!("G43 H{}", n));
+        }
+        if g49 {
+            pass(&mut out, "G49");
+        }
+
+        if g53 {
+            // One block, machine coordinates, never a FASTABS/MOVEABS: the
+            // machine point is not a work-coordinate point, and G53 is not modal.
+            if matches!(modal, Modal::Cw | Modal::Ccw) {
+                return Err(err("G53 with an arc: only G0/G1 machine moves are documented".to_string()));
+            }
+            if moved {
+                let word = match modal {
+                    Modal::Rapid => "G0",
+                    Modal::Cut => "G1",
+                    _ => return Err(err("G53 without a G0/G1 motion mode".to_string())),
+                };
+                let mut l = format!("G53 {}", word);
+                if let Some(v) = gx {
+                    mm_word(&mut l, 'X', v);
+                }
+                if let Some(v) = gy {
+                    mm_word(&mut l, 'Y', v);
+                }
+                if let Some(v) = gz {
+                    mm_word(&mut l, 'Z', v);
+                }
+                pass(&mut out, &l);
+                pos_unknown = true;
+            }
+        } else {
+            match modal {
+                Modal::Rapid if moved => {
+                    let mut l = String::from("FASTABS");
+                    if let Some(v) = gx {
+                        axis_word(&mut l, 'X', v);
+                        x = v;
+                    }
+                    if let Some(v) = gy {
+                        axis_word(&mut l, 'Y', v);
+                        y = v;
+                    }
+                    if let Some(v) = gz {
+                        axis_word(&mut l, 'Z', v);
+                        z = v;
+                    }
+                    out.push(l);
+                    pos_unknown = false;
+                }
+                Modal::Cut if moved => {
+                    let mut l = String::from("MOVEABS");
+                    if let Some(v) = gx {
+                        axis_word(&mut l, 'X', v);
+                        x = v;
+                    }
+                    if let Some(v) = gy {
+                        axis_word(&mut l, 'Y', v);
+                        y = v;
+                    }
+                    if let Some(v) = gz {
+                        axis_word(&mut l, 'Z', v);
+                        z = v;
+                    }
+                    out.push(l);
+                    cut_seen = true;
+                    pos_unknown = false;
+                }
+                Modal::Cw | Modal::Ccw if moved || arc_words => {
+                    let cw = matches!(modal, Modal::Cw);
+                    // The ISEL arc is planar in XY: a Z that changes along the
+                    // helix has no NCP equivalent, so it is refused, not guessed.
+                    if let Some(v) = gz {
+                        if (v - z).abs() > 1e-9 {
+                            return Err(err(format!(
+                                "helical arc: endpoint Z{} differs from the arc's start Z{}; the converter interpolates XY only",
+                                v, z
+                            )));
+                        }
+                    }
+                    if pos_unknown {
+                        return Err(err(
+                            "arc after a G53 machine-coordinate move: its start point is unknown".to_string(),
+                        ));
+                    }
+                    let (ex, ey) = (gx.unwrap_or(x), gy.unwrap_or(y));
+                    let center = if let Some(r) = gr {
+                        last_r = Some(r);
+                        last_style_ij = false;
+                        arc_center(x, y, ex, ey, r, cw).ok_or_else(|| err("R arc: no center fits (zero chord or R below half the chord)".to_string()))?
+                    } else if gi.is_some() {
+                        last_style_ij = true;
+                        let (di, dj) = if abs_ij {
+                            (gi.unwrap() - x, gj.unwrap() - y)
+                        } else {
+                            (gi.unwrap(), gj.unwrap())
+                        };
+                        last_ij = (di, dj);
+                        (x + di, y + dj)
+                    } else if last_style_ij || last_r.is_none() {
+                        // modal arc repeat: Fanuc reuses the previous center vector,
+                        // an omitted endpoint means a full circle back to start
+                        (x + last_ij.0, y + last_ij.1)
+                    } else {
+                        // modal repeat after an R arc: Fanuc repeats the R word
+                        arc_center(x, y, ex, ey, last_r.unwrap(), cw).ok_or_else(|| err("modal R arc: no center fits".to_string()))?
+                    };
+                    let mut l = String::from(if cw { "CWABS" } else { "CCWABS" });
+                    axis_word(&mut l, 'X', ex);
+                    axis_word(&mut l, 'Y', ey);
+                    if let Some(v) = gz {
+                        axis_word(&mut l, 'Z', v);
+                    }
+                    axis_word(&mut l, 'I', center.0);
+                    axis_word(&mut l, 'J', center.1);
+                    out.push(l);
+                    x = ex;
+                    y = ey;
+                    if let Some(v) = gz {
+                        z = v;
+                    }
+                    cut_seen = true;
+                }
+                Modal::None if moved => return Err(err("coordinates before any motion command".to_string())),
+                _ => {}
+            }
+        }
+
+        out.extend(aux);
 
         if program_end {
             break;
         }
     }
 
+    if let Some((t, line)) = pending_tool {
+        return Err(format!(
+            "Fanuc line {}: T{} was selected but no M6 changed to it, so the selection cannot be preserved",
+            line, t as i64
+        ));
+    }
     if out.is_empty() {
         return Err("Fanuc-format input contains no machining commands.".to_string());
     }

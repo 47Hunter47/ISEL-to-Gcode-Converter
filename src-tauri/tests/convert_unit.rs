@@ -1,4 +1,4 @@
-use isel_to_gcode::convert::{convert_file, fit_circle, parse_coord, try_arc_fit, RAPID_FEED};
+use isel_to_gcode::convert::{convert_file, convert_file_with_ratio, fit_circle, parse_coord, try_arc_fit, RAPID_FEED};
 
 // ── parse_coord ─────────────────────────────────────────────────────────────
 #[test] fn fast_int() { assert_eq!(parse_coord("MOVEABS X328495 Z-103460", &['X','Y','Z'])[&'X'], 328.495); }
@@ -203,4 +203,34 @@ fn direct_full_circle_arc_is_emitted_as_two_semicircles() {
     let expected = (20.0f64 * 20.0 + 20.0 * 20.0 + 1.0).sqrt() / RAPID_FEED
         + 2.0 * std::f64::consts::PI * 6.0 / (16667.0 / 16.6667);
     assert!((time - expected).abs() < 1e-6, "cycle time {time}, expected {expected}");
+}
+
+// ── vel_ratio variable (convert_file_with_ratio) ────────────────────────────
+#[test] fn vel_ratio_override_and_guard() {
+    // The divisor is a Variables-page value: VEL 25005 prints F1500 with the
+    // shipped 16.6667, F1000 when the ratio is overridden to 25.0, and the
+    // engine warns instead of trusting an unusable override.
+    let src = "VEL 25005\nMOVEABS X10000 Y10000 Z-1000\n";
+    let dir = std::env::temp_dir();
+    let conv = |ratio: Option<f64>, tag: &str| -> (Vec<String>, Vec<String>) {
+        let inp = dir.join(format!("isel_ratio_{}.isel", tag));
+        let outp = dir.join(format!("isel_ratio_{}.ngc", tag));
+        std::fs::write(&inp, src).unwrap();
+        let mut logs: Vec<String> = vec![];
+        let mut none: Option<Box<dyn FnMut(f64, &str)>> = None;
+        convert_file_with_ratio(inp.to_str().unwrap(), outp.to_str().unwrap(), false, None, ratio,
+                                &mut |m: &str| logs.push(m.to_string()), &mut none).unwrap();
+        let ngc: Vec<String> = std::fs::read_to_string(&outp).unwrap().lines().map(String::from).collect();
+        std::fs::remove_file(&inp).ok(); std::fs::remove_file(&outp).ok();
+        (ngc, logs)
+    };
+    let (ngc, logs) = conv(None, "def");
+    assert!(ngc.iter().any(|l| l.ends_with("F1500")), "{ngc:?}");
+    assert!(logs.iter().all(|l| !l.contains("unusable")), "{logs:?}");
+    let (ngc, logs) = conv(Some(25.0), "ok");
+    assert!(ngc.iter().any(|l| l.ends_with("F1000")), "{ngc:?}");
+    assert!(logs.iter().all(|l| !l.contains("unusable")), "{logs:?}");
+    let (ngc, logs) = conv(Some(-3.0), "bad");
+    assert!(ngc.iter().any(|l| l.ends_with("F1500")), "{ngc:?}");
+    assert!(logs.iter().any(|l| l.contains("unusable")), "{logs:?}");
 }

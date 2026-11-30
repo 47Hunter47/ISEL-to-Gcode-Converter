@@ -8,7 +8,7 @@
 // a shell dialog on a network share may take seconds, but the window never
 // freezes.
 
-use crate::convert::convert_file;
+use crate::convert::convert_file_with_ratio;
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, webview::WebviewWindowBuilder};
@@ -122,6 +122,7 @@ pub async fn convert(
     arcs: bool,
     corners: bool,
     params: Option<crate::corner::CornerParams>,
+    vel_ratio: Option<f64>,
 ) -> Result<(), String> {
     // The toggle is the bool; the edited parameters ride along when it is on.
     let corner = corners.then(|| params.unwrap_or_default());
@@ -146,7 +147,15 @@ pub async fn convert(
                 let _ = a_prog.emit("convert-progress", ProgressMsg { percent: p, text: t.to_string() });
             },
         ));
-        let done = convert_file(&input, &output, arcs, corner.as_ref(), &mut log, &mut progress);
+        let done = convert_file_with_ratio(
+            &input,
+            &output,
+            arcs,
+            corner.as_ref(),
+            vel_ratio,
+            &mut log,
+            &mut progress,
+        );
         if !buf.is_empty() {
             let _ = a_log.emit("convert-log", LogMsg { line: buf.join("\n") });
         }
@@ -188,6 +197,13 @@ pub fn get_version() -> &'static str {
 #[tauri::command]
 pub fn get_corner_defaults() -> crate::corner::CornerParams {
     crate::corner::CornerParams::default()
+}
+
+/// The built-in VEL->F divisor; the Variables page seeds its input from here
+/// so the default is never duplicated in the front end.
+#[tauri::command]
+pub fn get_vel_ratio_default() -> f64 {
+    crate::convert::VEL_RATIO
 }
 
 /// gcode::Counts + gcode::Bounds: everything the preview window's stats bar

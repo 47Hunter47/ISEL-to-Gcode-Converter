@@ -8,7 +8,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "
 import { Label } from "@/components/ui/label";
 import { Input } from "@/components/ui/input";
 import { Separator } from "@/components/ui/separator";
-import { FileCog, Info, Loader2 } from "lucide-react";
+import { FileCog, Info, Loader2, Variable } from "lucide-react";
 import Titlebar from "./Titlebar";
 import { api } from "./lib/api";
 import type { CornerParams, DoneMsg, FailedMsg, LogMsg, ProgressMsg } from "./lib/types";
@@ -49,6 +49,7 @@ const CORNER_FIELDS = [
 // real content instead of a fake second page
 const NAV = [
   { id: "converter", label: "Converter", icon: FileCog },
+  { id: "variables", label: "Variables", icon: Variable },
   { id: "about", label: "About", icon: Info },
 ] as const;
 
@@ -57,24 +58,32 @@ type Page = (typeof NAV)[number]["id"];
 export default function App() {
   const [input, setInput] = useState("");
   const [useArc, setUseArc] = useState(false);
-  const [corner, setCorner] = useState(false);
+  const [corner, setCorner] = useState(true);
   // edited corner policy; seeded from Rust so the defaults are never duplicated
   const [cornerParams, setCornerParams] = useState<CornerParams | null>(null);
+  // editable Variables-page value, also seeded from Rust (getVelRatioDefault)
+  const [velRatio, setVelRatio] = useState<number | null>(null);
   const [log, setLog] = useState<string[]>(initialLog);
   const [progress, setProgress] = useState(0);
   const [status, setStatus] = useState("Ready");
   const [converting, setConverting] = useState(false);
+  // true from the first instant convert() is entered, so Browse, the settings
+  // and drag/drop are locked during input validation too, not only after it
+  const [starting, setStarting] = useState(false);
   const [waitingDialog, setWaitingDialog] = useState(false);
+  // Parsing a long program for the preview takes seconds; the buttons and the
+  // status line must say so instead of looking frozen.
+  const [previewing, setPreviewing] = useState(false);
   const [lastOutput, setLastOutput] = useState<string | null>(null);
   const [msg, setMsg] = useState<DialogMsg | null>(null);
   const [dropping, setDropping] = useState(false);
   const [version, setVersion] = useState("");
   const [page, setPage] = useState<Page>("converter");
 
-  const busy = converting || waitingDialog;
+  const busy = starting || converting || waitingDialog || previewing;
   // mirrors for the async callbacks (state inside closures goes stale)
-  const vals = useRef({ input, useArc, corner, cornerParams });
-  vals.current = { input, useArc, corner, cornerParams };
+  const vals = useRef({ input, useArc, corner, cornerParams, velRatio });
+  vals.current = { input, useArc, corner, cornerParams, velRatio };
   const busyRef = useRef(false); // drag/drop lives outside React state flow
   busyRef.current = busy;
   const startingRef = useRef(false); // re-entry guard for convert()
@@ -83,16 +92,24 @@ export default function App() {
 
   const pushLog = (line: string) => setLog((l) => [...l, line]);
 
-  const setCornerScalar = (key: Exclude<keyof CornerParams, "profile">, text: string) => {
+  const parseNum = (text: string): number | null => {
+    // Number("") is 0 and Number(" ") is 0: an emptied field must keep its last
+    // number, not silently become zero
+    if (text.trim() === "") return null;
     const n = Number(text);
+    return Number.isFinite(n) ? n : null;
+  };
+
+  const setCornerScalar = (key: Exclude<keyof CornerParams, "profile">, text: string) => {
+    const n = parseNum(text);
     // ignore the NaN of a half-typed/emptied field; the converter clamps range
     // anyway, so keeping the last number beats inventing one here
-    if (Number.isFinite(n)) setCornerParams((p) => p && { ...p, [key]: n });
+    if (n !== null) setCornerParams((p) => p && { ...p, [key]: n });
   };
 
   const setProfileRow = (i: number, col: 0 | 1, text: string) => {
-    const n = Number(text);
-    if (!Number.isFinite(n)) return;
+    const n = parseNum(text);
+    if (n === null) return;
     setCornerParams((p) =>
       p && {
         ...p,
@@ -131,6 +148,7 @@ export default function App() {
   const convert = async () => {
     if (startingRef.current) return; // Enter already fired while an earlier start awaited
     startingRef.current = true;
+    setStarting(true);
     try {
       // immutable snapshot of what THIS conversion runs with; completion text
       // must describe it, not whatever the (disabled but re-renderable) UI says
@@ -221,7 +239,7 @@ export default function App() {
       }
 
       try {
-        await api.convert(v.input, out, v.useArc, v.corner, v.corner ? v.cornerParams : null);
+        await api.convert(v.input, out, v.useArc, v.corner, v.corner ? v.cornerParams : null, v.velRatio);
       } catch (e) {
         setConverting(false);
         setStatus("Error occurred");
@@ -231,25 +249,33 @@ export default function App() {
       }
     } finally {
       startingRef.current = false;
+      setStarting(false);
     }
   };
 
   const preview = async () => {
-    if (!lastOutput) return;
+    if (!lastOutput || previewing) return;
+    const prev = status; // e.g. "Conversion complete!" survives the round trip
+    setPreviewing(true);
+    setStatus("Loading preview\u2026");
     try {
       // a vanished output file is a silent no-op (decided Rust side)
       const m = await api.openPreview(lastOutput);
       if (m) setMsg({ title: "Preview", body: m });
     } catch (e) {
       setMsg({ title: "Preview Error", body: String(e) });
+    } finally {
+      setPreviewing(false);
+      setStatus(prev);
     }
   };
 
   useEffect(() => {
     if (!isTauri) return; // bare-browser peek: no IPC host to talk to
     api.getVersion().then(setVersion).catch(() => setVersion("?"));
-    // seed the About editor; if the defaults cannot be fetched it stays hidden
+    // seed the Variables editors; if the defaults cannot be fetched they stay hidden
     api.getCornerDefaults().then(setCornerParams).catch(() => {});
+    api.getVelRatioDefault().then(setVelRatio).catch(() => {});
     api.getPrefill().then((p) => {
       if (p) {
         setInput(p);
@@ -368,27 +394,19 @@ export default function App() {
                   onClick={preview}
                   className="w-28 font-semibold text-[#6ccb5f] hover:bg-[rgba(108,203,95,0.16)]"
                 >
-                  Preview
+                  {previewing ? "Loading..." : "Preview"}
                 </Button>
               </div>
             )}
           </div>
 
-          {page === "about" ? (
+          {page === "variables" ? (
             <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto pt-4">
-              <section className="fluent-card select-text">
-                <div>ISEL &rarr; G-code Converter v{version}</div>
-                <div className="mt-2">Developed by ISIN Heaters Ltd.</div>
-                <div className="mt-2 text-zinc-400">Converts ISEL/CAM and Fanuc-format programs to G-code for CNC milling machines.</div>
-                <div className="mt-2 font-mono text-[12px] text-zinc-300">
-                  CLI: ISEL_to_Gcode.exe convert in.isel out.ngc [--arcs] [--corners]
-                </div>
-              </section>
-              {corner && cornerParams && (
+              {cornerParams && (
                 <section className="fluent-card select-text">
                   <Label className="text-[11px] tracking-widest text-zinc-500">CORNER FEED PARAMETERS</Label>
                   <div className="mt-1 text-[12px] text-zinc-400">
-                    Shown while Corner Feed Reduction is on; applied to the next conversion. The converter clamps every value to a usable range.
+                    Used when Corner Feed Reduction is on (Converter page); applied to the next conversion. The converter clamps every value to a usable range.
                   </div>
                   <div className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2">
                     {CORNER_FIELDS.map((f) => (
@@ -431,6 +449,38 @@ export default function App() {
                   </div>
                 </section>
               )}
+              {velRatio !== null && (
+                <section className="fluent-card select-text">
+                  <Label className="text-[11px] tracking-widest text-zinc-500">VELOCITY CONVERSION</Label>
+                  <div className="mt-1 text-[12px] text-zinc-400">
+                    ISEL VEL values are divided by this number to get the printed F (mm/min). 16.6667 matches the ISIN machine (VEL 25005 &rarr; F1500); change only if your controller reads VEL differently. Applied to the next conversion.
+                  </div>
+                  <label className="mt-3 block w-48">
+                    <span className="text-[12px] text-zinc-400">VEL &rarr; F divisor</span>
+                    <Input
+                      type="number"
+                      step="any"
+                      className="mt-1 bg-[#1f1f1f] font-mono text-[12px] text-zinc-100"
+                      value={velRatio}
+                      onChange={(e) => {
+                        const n = parseNum(e.target.value);
+                        if (n !== null) setVelRatio(n);
+                      }}
+                    />
+                  </label>
+                </section>
+              )}
+            </div>
+          ) : page === "about" ? (
+            <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto pt-4">
+              <section className="fluent-card select-text">
+                <div>ISEL &rarr; G-code Converter v{version}</div>
+                <div className="mt-2">Developed by ISIN Heaters Ltd.</div>
+                <div className="mt-2 text-zinc-400">Converts ISEL/CAM and Fanuc-format programs to G-code for CNC milling machines.</div>
+                <div className="mt-2 font-mono text-[12px] text-zinc-300">
+                  CLI: ISEL_to_Gcode.exe convert in.isel out.ngc [--arcs] [--corners]
+                </div>
+              </section>
             </div>
           ) : (
             <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto pt-4">

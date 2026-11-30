@@ -394,16 +394,22 @@ fn repeated_xy_with_only_z_moving_is_never_a_corner_and_never_reduced() {
     // The regression: X/Y repeated on the line but only Z moves. It used to be a
     // zero-length XY segment that a nearby corner could hand a factor to, while
     // the converter times the move in 3D — so the plunge ran at corner feed.
+    // The dive line itself is still never reduced; what it now does (user rule)
+    // is halve the feed of the line that parked the tool over the dive point.
     let text = "VEL 16667\nMOVEABS X0 Y0 Z0\nMOVEABS X100000 Y0 Z0\n\
 MOVEABS X100000 Y0 Z-500\nMOVEABS X100000 Y10000 Z-500\n";
     let p = analyze(text);
     assert_eq!(p.corners, 0, "the run ends at the plunge: {:?}", p.factors);
-    assert!(p.factors.is_empty());
+    assert_eq!(p.factors.len(), 1, "{:?}", p.factors);
+    assert_eq!(p.factors.get(&4), None, "the dive line itself is never reduced: {:?}", p.factors);
+    assert_eq!(p.factors.get(&3), Some(&0.5), "the approach into the dive halves: {:?}", p.factors);
 
     let (on, _, _) = run(text, false, true);
     let (off, _, _) = run(text, false, false);
     assert_only_feeds_differ(&off, &on);
-    assert_eq!(on.matches(" F").count(), 1, "only the VEL F:\n{}", on);
+    // half feed on the approach, the dive itself restores the plunge feed
+    // (the third F is the header's initial feed word)
+    assert_eq!(on.matches(" F").count(), 3, "approach + restore:\n{}", on);
 }
 
 #[test]
@@ -649,12 +655,12 @@ MOVEABS X10000 Y10000 Z-1000\nCWABS X20000 Y10000 I15000 J10000\n";
     let lines: Vec<&str> = on.lines().collect();
     let corner = lines.iter().position(|l| l.contains("Y10.000")).unwrap();
     assert_eq!(lines[corner - 1].matches(" F400").count(), 1, "corner line");
-    // The arc (r = 5 mm) now carries its own factor, sqrt(5/8) = 0.79, printed
+    // The arc (r = 5 mm) now carries its own factor, sqrt(5/15) = 0.58, printed
     // once on its first G1 line; the corner's F400 must not leak into it.
     let first_arc = lines[corner + 1];
     assert!(first_arc.contains(" G1 X"), "{}", first_arc);
     assert!(
-        first_arc.ends_with(" F791"),
+        first_arc.ends_with(" F577"),
         "arc runs at its own curvature feed: {}",
         first_arc
     );
@@ -689,14 +695,15 @@ fn rounded_slot_arcs_are_curves_not_corners() {
     // one factor per arc run (four here: two caps, cut twice), never one per vertex
     assert!(vals.len() <= p.arcs, "{} factors for {} arcs: {:?}", vals.len(), p.arcs, vals);
     assert!(
-        vals.last().unwrap() - vals.first().unwrap() < 0.06,
+        vals.last().unwrap() - vals.first().unwrap() < 0.14,
         "the same geometry must give the same arc feed: {:?}",
         vals
     );
-    // A 2.7 mm radius cap is a real U-turn: sqrt(2.7/8) is the curvature ceiling,
-    // far below the ~6 % a per-window angle would give.
+    // A 2.7 mm radius cap is a real U-turn: sqrt(2.7/15) = 0.42 is the curvature
+    // ceiling, far below the ~6 % a per-window angle would give. The cap spread
+    // is wider at 15 mm than at 8: sqrt maps the cap radii onto a broader band.
     assert!(
-        vals.iter().all(|f| *f > 0.5 && *f < 0.72),
+        vals.iter().all(|f| *f > 0.40 && *f < 0.60),
         "a 2.7 mm U-turn slows by radius, got {:?}",
         vals
     );
@@ -1164,4 +1171,418 @@ fn ui_wire_shape_is_camel_case_with_defaults_filled_in() {
     assert!(json.contains("\"windowMm\""));
     assert!(json.contains("\"arcFullRadiusMm\""));
     assert!(!json.contains("window_mm"));
+}
+
+// ── jitter / noise validation (CAM coordinate scatter) ────────────────────
+// Measurement helpers: the matrices below were first run in a measure pass
+// and the assertions now pin what the shipped constants actually do.
+
+/// (corners, arcs, reduced-segment count, worst factor, mean factor) of a path.
+fn scan(pts: &[(f64, f64)]) -> (usize, usize, usize, f64, f64) {
+    let p = analyze(&prog(pts));
+    let n = pts.len() - 1;
+    let mut red = 0;
+    let (mut fmin, mut fsum) = (1.0f64, 0.0f64);
+    for s in 0..n {
+        let f = seg(&p, s);
+        if f < 1.0 {
+            red += 1;
+        }
+        fmin = fmin.min(f);
+        fsum += f;
+    }
+    (p.corners, p.arcs, red, fmin, fsum / n as f64)
+}
+
+/// Deterministic LCG uniform in [-amp, +amp), same flavour as `u_turn_pts`.
+fn jitter(seed: u32, amp: f64, i: usize) -> f64 {
+    let mut s = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+    for _ in 1..i {
+        s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+    }
+    2.0 * amp * ((s >> 8) as f64 / 16777216.0 - 0.5)
+}
+
+#[test]
+fn perfect_straights_stay_unreduced_at_every_density() {
+    // spec 2A: one 100 mm line cut at five segment lengths, plus the
+    // 10/100/500/1000-segment sweep of spec 3
+    for step in [0.1, 0.3, 0.5, 1.0, 2.0] {
+        let n = (100.0 / step) as usize + 1;
+        let pts: Vec<(f64, f64)> = (0..n).map(|i| (i as f64 * step, 0.0)).collect();
+        let (c, a, red, _, _) = scan(&pts);
+        assert_eq!((c, a, red), (0, 0, 0), "step {} mm: {:?}", step, (c, a, red));
+    }
+    for n in [11usize, 101, 501, 1001] {
+        let step = 100.0 / (n - 1) as f64;
+        let pts: Vec<(f64, f64)> = (0..n).map(|i| (i as f64 * step, 0.0)).collect();
+        let (c, a, red, _, _) = scan(&pts);
+        assert_eq!((c, a, red), (0, 0, 0), "{} segments: {:?}", n, (c, a, red));
+    }
+    // byte-identity through the converter on the densest and a coarse case
+    for step in [0.1, 2.0] {
+        let n = (100.0 / step) as usize + 1;
+        let pts: Vec<(f64, f64)> = (0..n).map(|i| (i as f64 * step, 0.0)).collect();
+        let (on, _, t_on) = run(&prog(&pts), false, true);
+        let (off, _, t_off) = run(&prog(&pts), false, false);
+        assert_eq!(on, off, "a straight changed bytes at step {}", step);
+        assert_eq!(t_on, t_off);
+    }
+}
+
+#[test]
+fn alternating_jitter_matrix_is_measured_and_pinned() {
+    // spec 2B: +/- amp alternating on every point, each level x each step.
+    // Pinned here (and by alternating_noise_up_to_10_micron for 0.3/2/10):
+    // up to 10 um never reduces a single segment at step >= 0.3.
+    for amp in [0.001, 0.003, 0.005, 0.010] {
+        for step in [0.1, 0.3, 0.5, 1.0, 2.0] {
+            let (c, a, red, fmin, _) = scan(&straight_with_noise(
+                ((100.0 / step) as usize).min(600), step, amp, false,
+            ));
+            assert_eq!((c, a, red), (0, 0, 0), "amp {} step {}: {:?}", amp, step, (c, a, red, fmin));
+        }
+    }
+    // 50 um, measured: at a 0.1 mm step the sawtooth slope is atan(0.1/0.1)
+    // = 45 deg per segment — genuine zigzag geometry, and every segment
+    // slows. From 0.3 mm up the same amplitude averages out of the 1 mm
+    // chords: only the clamped run ends touch the feed (<= 2 corners,
+    // <= 8 edge segments, factor > 0.9). The boundary at a 1 mm step sits
+    // where the vertex turn crosses the 12 deg floor: 2*atan(2a/1mm) = 12
+    // deg -> a = 52 um. Measured pins: 50 um stays unreduced, 60 um forms
+    // corners — the algorithm classifies DIRECTION, not deviation.
+    let (c, a, red, fmin, _) = scan(&straight_with_noise(600, 0.1, 0.050, false));
+    assert!(c > 100 && red > 400 && fmin > 0.25 && fmin < 0.9,
+        "0.1 mm x 50 um read as a straight: {:?}", (c, a, red, fmin));
+    for step in [0.3, 0.5, 1.0, 2.0] {
+        let n = ((100.0 / step) as usize).min(600);
+        let (c, a, red, fmin, _) = scan(&straight_with_noise(n, step, 0.050, false));
+        assert!(c <= 2 && a == 0 && red <= 8 && fmin > 0.9,
+            "50 um sawtooth at step {} slowed the line: {:?}", step, (c, a, red, fmin));
+    }
+    // 60 um at a 1 mm step crosses the floor: measured, the whole 100 mm
+    // line becomes ONE curved section at 0.722 (arcs 1, corners 0), not a
+    // corner series. The alternating +-6.8 deg slope feeds the curve
+    // section mean; the number itself is pinned as measured.
+    let (c, a, red, fmin, _) = scan(&straight_with_noise(101, 1.0, 0.060, false));
+    assert!(a >= 1 && red == 100 && fmin < 0.99, "60 um at 1 mm step must slow the line: {:?}", (c, a, red, fmin));
+}
+
+#[test]
+fn random_jitter_is_deterministic_and_measured() {
+    // spec 2C: seeded LCG Y-scatter, three amplitudes. Determinism is a hard
+    // requirement; the reduction numbers pin the measured behaviour.
+    for amp in [0.005, 0.010, 0.020] {
+        for step in [0.3, 1.0] {
+            let n = (100.0 / step) as usize + 1;
+            let pts: Vec<(f64, f64)> = (0..n)
+                .map(|i| (i as f64 * step, jitter(42, amp, i)))
+                .collect();
+            let p1 = analyze(&prog(&pts));
+            let p2 = analyze(&prog(&pts));
+            assert_eq!(p1.factors, p2.factors, "random jitter not deterministic: amp {} step {}", amp, step);
+            let (c, a, red, _, _) = scan(&pts);
+            assert_eq!((c, a, red), (0, 0, 0), "amp {} step {}: {:?}", amp, step, (c, a, red));
+            // measured: uniform scatter to +-20 um (worst-case 2 mm chord
+            // tilt ~ 1.1 deg) also leaves every segment at full feed
+        }
+    }
+}
+
+#[test]
+fn drift_and_broad_arc_are_indistinguishable_by_design() {
+    // spec 2D: a small irregular random-walk drift and a genuine R20 mm
+    // quarter arc. Measured facts pinned:
+    // - the random walk (100 mm, +-2 um per 0.5 mm step) stays unreduced;
+    // - the R20 arc turns 5.7 deg over the 1 mm window, under the 12 deg
+    //   floor, and also stays unreduced: with the current constants the
+    //   algorithm CANNOT tell these apart, and it also cannot tell the R20
+    //   arc from the straight. This is reported, not hidden.
+    let n = 201;
+    let pts: Vec<(f64, f64)> = (0..n)
+        .map(|i| (i as f64 * 0.5, jitter(7, 0.002, i)))
+        .collect();
+    let (c, a, red, fmin, _) = scan(&pts);
+    assert_eq!((c, a, red), (0, 0, 0), "irregular drift reduced: {:?}", (c, a, red, fmin));
+    let r = 20.0;
+    let pts: Vec<(f64, f64)> = (0..=63)
+        .map(|i| {
+            let a = i as f64 * 0.02; // 0.4 mm chord steps, 1.26 rad ~ 72 deg
+            (r * a.sin(), r - r * a.cos())
+        })
+        .collect();
+    let (c, a, red, fmin, _) = scan(&pts);
+    assert_eq!((c, a, red), (0, 0, 0), "R20 arc reduced: {:?}", (c, a, red, fmin));
+    // and the R20 line is genuinely a curve: a flat 12 deg floor hides it.
+    // Half the window (0.5 mm) would see ~11 deg; only the radius rule can.
+}
+
+#[test]
+fn real_features_survive_jitter_at_their_clean_feed() {
+    // spec 2E: clean vs jittered must agree. Sharp corners reuse corner_pts
+    // (already jitter-pinned); this adds the dense 0.1 mm-step versions and
+    // the arc ladder R1.5 / R2.7 / R4 / R8 / R20 with and without scatter.
+    for deg in [45.0f64, 90.0, 180.0] {
+        let a = deg.to_radians();
+        // a leg out, a corner, a leg back at `deg`: three +/- 4 um scatter
+        // points on each leg, the same construction clean and dirty so the
+        // angle itself is identical and only the coordinates differ
+        let mk = |jit: bool| {
+            let jx = |k| if jit { jitter(11, 0.004, k) } else { 0.0 };
+            let jy = |k| if jit { jitter(13, 0.004, k + 1) } else { 0.0 };
+            let mut v = vec![(jx(0), jy(1))];
+            for k in 1..=3 {
+                v.push((k as f64 * 3.0 + jx(k), jy(k + 1)));
+            }
+            v.push((10.0 + jx(4), jy(5)));
+            let (dx, dy) = (a.cos(), a.sin());
+            for k in 1..=3 {
+                let d = k as f64 * 3.0;
+                v.push((10.0 + d * dx + jx(4 + k), d * dy + jy(8 + k)));
+            }
+            v.push((10.0 + 10.0 * dx + jx(8), 10.0 * dy + jy(9)));
+            v
+        };
+        let clean = scan(&mk(false));
+        let jit = analyze(&prog(&mk(true)));
+        assert!(jit.corners >= 1, "{} deg corner lost among jitter points", deg);
+        assert!(!jit.factors.is_empty(), "{} deg: jittered corner unreduced {:?}", deg, jit.factors);
+        let fc = clean.3;
+        let fj = jit.factors.values().copied().fold(1.0f64, f64::min);
+        assert!((fj - fc).abs() <= 0.05, "{} deg: clean {:.3} jittered {:.3}", deg, fc, fj);
+    }
+    for r in [1.5, 2.7, 4.0, 8.0, 20.0] {
+        let clean = u_min_factor(r, 60, 0.0, false);
+        let jit = u_min_factor(r, 60, 0.002, false);
+        assert!((jit - clean).abs() <= 0.05, "R{} U-turn moved by 2 um noise: {} vs {}", r, jit, clean);
+        if r <= 4.0 {
+            assert!(clean < 0.9, "R{} genuine U-turn ran at full feed", r);
+            assert!(jit < 0.9, "R{} jittered U-turn ran at full feed", r);
+        }
+    }
+}
+
+#[test]
+fn density_of_segments_does_not_move_the_feed_profile() {
+    // spec 3: same geometry, many samplings. A 90 deg corner reached over
+    // n steps of 100/n mm must land on the same 0.40 whatever n is; the
+    // quarter arcs must give the same factor whatever the step length is.
+    for n in [1usize, 10, 100, 1000] {
+        let step = 100.0 / n as f64;
+        let mut pts: Vec<(f64, f64)> = (0..=n).map(|i| (i as f64 * step, 0.0)).collect();
+        pts.push((100.0, 10.0));
+        let p = analyze(&prog(&pts));
+        let f = p.factors.values().copied().fold(1.0f64, f64::min);
+        assert!((f - 0.4).abs() <= 0.03, "90 deg reached in {} steps: {}", n, f);
+    }
+    // R4 quarter arc sampled at 5 different densities: same worst factor
+    let mut fs = vec![];
+    for n in [5usize, 10, 20, 40, 80] {
+        let r = 4.0;
+        let pts: Vec<(f64, f64)> = (0..=n)
+            .map(|i| {
+                let a = std::f64::consts::FRAC_PI_2 * i as f64 / n as f64;
+                (r * a.sin(), r - r * a.cos())
+            })
+            .collect();
+        let p = analyze(&prog(&pts));
+        fs.push(p.factors.values().copied().fold(1.0f64, f64::min));
+    }
+    let fmin = fs.iter().copied().fold(1.0f64, f64::min);
+    let fmax = fs.iter().copied().fold(0.0f64, f64::max);
+    // sqrt(r/15) at r=4 is 0.516; coarse sampling reads the chord as a blunter
+    // arc, so the arc's own turn profile lifts the coarse cases a little. The
+    // band is the measured spread at R_FULL=15, it was 0.08 at R_FULL=8.
+    assert!(fmax - fmin <= 0.12, "R4 quarter arc drifts with density: {:?}", fs);
+    // R4 U-turn at 20/40/60/120/240 segments
+    let mut fs = vec![];
+    for n in [20usize, 40, 60, 120, 240] {
+        fs.push(u_min_factor(4.0, n, 0.0, false));
+    }
+    let fmin = fs.iter().copied().fold(1.0f64, f64::min);
+    let fmax = fs.iter().copied().fold(0.0f64, f64::max);
+    assert!(fmax - fmin <= 0.08, "R4 U-turn drifts with density: {:?}", fs);
+}
+
+#[test]
+fn jittered_programs_only_ever_change_feeds() {
+    // spec 5 on the jitter corpus: geometry bytes identical, F never above
+    // base, time never below the unreduced time
+    for (name, pts, expect_untouched) in [
+        ("alt 5um/0.3", straight_with_noise(334, 0.3, 0.005, false), true),
+        ("rand 10um/1.0", (0..101).map(|i| (i as f64, jitter(42, 0.010, i))).collect::<Vec<_>>(), true),
+        ("rand 20um/0.3", (0..334).map(|i| (i as f64 * 0.3, jitter(42, 0.020, i))).collect::<Vec<_>>(), true),
+    ] {
+        let (on, _, t_on) = run(&prog(&pts), false, true);
+        let (off, _, t_off) = run(&prog(&pts), false, false);
+        assert_only_feeds_differ(&off, &on);
+        let fs = f_values(&on);
+        assert!(fs.iter().all(|&v| v <= FEED + 0.5), "{}: feed above base: {}", name, on);
+        assert!(t_on >= t_off - 1e-9, "{}: reduced path faster", name);
+        if expect_untouched {
+            assert_eq!(on, off, "{}: expected byte-identical", name);
+            assert_eq!(t_on, t_off);
+        }
+    }
+}
+
+#[test]
+fn z_descent_with_xy_jitter_is_not_geometry() {
+    // spec 5 (Z must not disturb the XY jitter math): a ramping cut, 0.5 mm
+    // XY steps, 0.01 mm Z per step, +-3 um Y scatter. XY direction never
+    // changes; the Z step stays far below the depth-commit line.
+    let mut s = String::from("VEL 16667\n");
+    for i in 0..200 {
+        let y = jitter(23, 0.003, i);
+        s.push_str(&format!(
+            "MOVEABS X{:.0} Y{:.0} Z-{:.0}\n",
+            i as f64 * 500.0,
+            (y * 1000.0).round(),
+            10.0 + i as f64 * 10.0
+        ));
+    }
+    let p = analyze(&s);
+    assert_eq!((p.corners, p.arcs), (0, 0), "z ramp created geometry: {:?}", p.factors);
+    assert!(p.factors.is_empty(), "{:?}", p.factors);
+}
+
+// ── a repeated point with an unchanged Z is not a plunge ────────────────────
+//
+// Every Z-bearing MOVEABS used to end the analysis run, even when X, Y and Z
+// were all unchanged: a post that repeats the position (with the height it is
+// already at) then broke a corner in two. Only a Z that actually moves is a
+// plunge; a repeated point is the same corner again (contract, pitfall 5).
+fn z_prog(repeat: &str) -> String {
+    // (0,0) -> (10,0) -> (20,0)   [the corner]   -> (20,20) -> (20,30)
+    format!(
+        "FASTABS X0 Y0\nVEL 16667\nMOVEABS X10000 Y0 Z0\nMOVEABS X20000 Y0 Z0\n{repeat}\
+         MOVEABS X20000 Y20000 Z0\nMOVEABS X20000 Y30000 Z0\n"
+    )
+}
+
+fn factor_values(plan: &CornerPlan) -> Vec<i64> {
+    let mut v: Vec<i64> = plan.factors.values().map(|f| (f * 1000.0).round() as i64).collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn unchanged_z_on_a_duplicate_point_does_not_break_the_run() {
+    let plain = analyze(&z_prog(""));
+    let dup = analyze(&z_prog("MOVEABS X20000 Y0 Z0\n"));
+    assert_eq!(
+        factor_values(&dup),
+        factor_values(&plain),
+        "the repeated point changed the analysis:\nplain {:?}\ndup {:?}",
+        plain.factors,
+        dup.factors
+    );
+    assert_eq!(dup.corners, plain.corners, "the corner was lost");
+    assert!(!dup.factors.is_empty(), "the corner must still be reduced");
+    // the duplicate line itself (ordinal 5) carries no factor: it is a
+    // zero-length move, and nothing may ever reduce one
+    assert!(!dup.factors.contains_key(&5), "{:?}", dup.factors);
+}
+
+#[test]
+fn factor_ordinals_stay_on_their_own_lines_after_the_repeat() {
+    // one line inserted => every later factor moves exactly one ordinal
+    let plain = analyze(&z_prog(""));
+    let dup = analyze(&z_prog("MOVEABS X20000 Y0 Z0\n"));
+    for (line, f) in &plain.factors {
+        let shifted = if *line >= 5 { line + 1 } else { *line };
+        assert_eq!(
+            dup.factors.get(&shifted),
+            Some(f),
+            "factor for line {} did not follow the inserted line ({:?} vs {:?})",
+            line,
+            plain.factors,
+            dup.factors
+        );
+    }
+}
+
+#[test]
+fn a_real_z_plunge_still_ends_the_run() {
+    let plunged = analyze(&z_prog("MOVEABS X20000 Y0 Z-1000\n"));
+    assert_eq!(
+        plunged.corners, 0,
+        "a plunge must split the run, so the corner has no neighbour to be measured against: {:?}",
+        plunged.factors
+    );
+    // the straight stays a straight; only the line parking the tool over the
+    // dive point halves, and that halving rides on it alone
+    assert_eq!(plunged.factors.len(), 1, "{:?}", plunged.factors);
+    assert_eq!(
+        plunged.factors.get(&4),
+        Some(&0.5),
+        "the line before the dive halves: {:?}",
+        plunged.factors
+    );
+}
+
+#[test]
+fn a_short_z_bearing_step_over_still_ends_the_run() {
+    // 0.1 mm XY with a 0.1 mm Z step: commits depth, so it is not a cut
+    let jogged = analyze(&z_prog("MOVEABS X20100 Y0 Z-100\n"));
+    assert!(
+        jogged.factors.is_empty(),
+        "a Z-bearing step-over must split the run: {:?}",
+        jogged.factors
+    );
+}
+
+#[test]
+fn corner_on_changes_only_feed_words_when_a_point_repeats() {
+    let text = z_prog("MOVEABS X20000 Y0 Z0\n");
+    let (off, _, _) = run(&text, false, false);
+    let (on, _, _) = run(&text, false, true);
+    assert_only_feeds_differ(&off, &on);
+    assert!(
+        f_values(&on).iter().any(|f| *f < 999.0),
+        "corner mode must still reduce the corner: {}",
+        on
+    );
+    // the duplicate line is still emitted twice, unchanged (g1_moves strips the F)
+    let dup = " G1 X20.000 Y0.000 Z0.000";
+    assert_eq!(g1_moves(&off).iter().filter(|l| l.ends_with(dup)).count(), 2, "{}", off);
+    assert_eq!(g1_moves(&on).iter().filter(|l| l.ends_with(dup)).count(), 2, "{}", on);
+}
+
+#[test]
+fn the_move_parking_the_tool_over_a_dive_point_halves_its_feed() {
+    // user rule: a pure-Z descent must not be entered at full cutting speed.
+    // Only the line that parks the tool at the dive XY halves; the dive line
+    // itself keeps the plunge feed (pure_z_line_never_carries_a_reduced_feed
+    // pins that side), a jog (XY+Z step-over) is not a dive, and a level
+    // change done at a rapid has no cut line before it to halve.
+    let dive = "VEL 16667\nFASTABS X0 Y0\nMOVEABS X0 Y0 Z0\n\
+                MOVEABS X50000 Y0 Z0\nMOVEABS Z-100\nMOVEABS X0 Y0 Z-100\n";
+    let p = analyze(dive);
+    assert_eq!(p.factors.get(&4), Some(&0.5), "{:?}", p.factors);
+    assert_eq!(p.factors.len(), 1, "the halving rides once: {:?}", p.factors);
+    let (on, _, t_on) = run(dive, false, true);
+    let (off, _, t_off) = run(dive, false, false);
+    assert_only_feeds_differ(&off, &on);
+    let park = on.lines().find(|l| l.contains("X50.000 Y0.000 Z0.000")).unwrap();
+    assert!(park.contains(" F500"), "the approach halves: {}", park);
+    assert!(
+        on.lines().any(|l| l.contains(" G1 ") && l.ends_with("Z-0.100 F1000")),
+        "the dive restores the plunge feed:\n{}", on
+    );
+    assert!(t_on > t_off, "halving an approach must cost time: {t_on} vs {t_off}");
+
+    // a retract (Z up) is not a dive: nothing halves before it
+    let back = "VEL 16667\nMOVEABS X0 Y0 Z-100\nMOVEABS X50000 Y0 Z-100\n\
+                MOVEABS Z0\nMOVEABS X0 Y0 Z0\n";
+    assert!(analyze(back).factors.is_empty(), "a retract is not a dive");
+
+    // the dive after a rapid has no parked cut line: rapids carry no F
+    let rapid = "FASTABS X50000 Y0\nVEL 16667\nMOVEABS Z-100\nMOVEABS X0 Y0 Z-100\n";
+    assert!(analyze(rapid).factors.is_empty(), "approach was a rapid: {:?}", analyze(rapid).factors);
+
+    // a jog carries XY motion: it is a step-over, not a dive (run split only)
+    let jog = "VEL 16667\nMOVEABS X0 Y0 Z0\nMOVEABS X50000 Y0 Z0\n\
+               MOVEABS X50100 Y0 Z-100\nMOVEABS X0 Y0 Z-100\n";
+    assert!(analyze(jog).factors.is_empty(), "a jog is not a dive: {:?}", analyze(jog).factors);
 }

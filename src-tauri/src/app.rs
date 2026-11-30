@@ -74,6 +74,7 @@ pub fn run_with(prefill: Option<String>) {
             commands::get_prefill,
             commands::get_version,
             commands::get_corner_defaults,
+            commands::get_vel_ratio_default,
             commands::preview_stats,
             commands::preview_data,
             commands::preview_fit,
