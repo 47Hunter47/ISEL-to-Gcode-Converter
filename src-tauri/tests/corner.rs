@@ -475,6 +475,103 @@ fn a_curve_is_never_slower_than_the_corner_it_rounds() {
     assert!(fr < 0.9, "still slowed: {}", fr);
 }
 
+/// The serpentine of Mert's 1.ncp, reduced to its shape: a 60 mm row, a 0.1 mm
+/// jog that carries the 0.15 mm Z step to the next pass, then the next row back.
+/// The jog is ten times shorter than the 1 mm analysis window, so the chord
+/// jumped across it and read the one pass end as a 180 deg reversal at *both* of
+/// its ends; each of those put the profile floor on the whole 60 mm row that met
+/// it (F375 on rows whose base feed is F1500 — the reported straight-line
+/// slowdown). A jog that commits as much depth as it travels in plane is a
+/// step-over, so the run ends there and neither row is corner territory.
+#[test]
+fn a_jog_that_commits_depth_ends_the_run() {
+    let text = "VEL 25005\nMOVEABS Z-50\nMOVEABS X0 Y0\nMOVEABS X60000 Y0\n\
+                MOVEABS X60100 Y0 Z-150\nMOVEABS X0 Y-100\nMOVEABS X-2000 Y-100\n";
+    let p = analyze(text);
+    assert!(p.factors.is_empty(), "the pass end must not slow either row: {:?}", p.factors);
+
+    let (on, _, t_on) = run(text, false, true);
+    let (off, _, t_off) = run(text, false, false);
+    assert_only_feeds_differ(&off, &on);
+    assert_eq!(
+        on.lines().filter(|l| l.contains(" G1") && l.contains(" F")).count(),
+        0,
+        "a row carries a reduced feed:\n{}",
+        on
+    );
+    assert_eq!(t_on, t_off, "nothing on this path is slowed");
+}
+
+/// The same machine, the other purlin: every pass ends in a tip fillet of
+/// r=0.59 mm built from 0.13 mm steps — 0.85 mm of path, shorter than the 1 mm
+/// analysis window. Each step looked like its own sharp corner, so the corner
+/// feed landed on the 62.8 mm row tangent to the tip (F859 on a row whose base
+/// feed is F1500). A cluster that has a radius of its own is one curved feature:
+/// the fillet runs slow, the rows it touches keep their feed. Lines are Mert's
+/// 1.ncp, jog included.
+#[test]
+fn a_tip_fillet_shorter_than_the_window_does_not_slow_the_row_it_touches() {
+    let text = "FASTABS X-296946 Y82151\nVEL 25005\nMOVEABS Z-50\n\
+        MOVEABS X-296946 Y82151\n\
+        MOVEABS X-298558 Y92267\n\
+        MOVEABS X-298583 Y92402\n\
+        MOVEABS X-298618 Y92542\n\
+        MOVEABS X-298658 Y92627\n\
+        MOVEABS X-298718 Y92702\n\
+        MOVEABS X-298798 Y92772\n\
+        MOVEABS X-298903 Y92832\n\
+        MOVEABS X-299041 Y92860\n\
+        MOVEABS X-361850 Y92865\n\
+        MOVEABS X-361750 Y92860 Z-150\n\
+        MOVEABS X-299021 Y92855\n\
+        MOVEABS X-298898 Y92827\n\
+        MOVEABS X-298803 Y92772\n\
+        MOVEABS X-298721 Y92705\n\
+        MOVEABS X-298648 Y92607\n\
+        MOVEABS X-298608 Y92507\n";
+    let base = 25005.0 / 16.6667;
+    let p = analyze(text);
+    assert!(
+        p.factors.values().all(|&f| f >= 0.30),
+        "no line may drop to the corner floor here: {:?}",
+        p.factors
+    );
+
+    let (on, _, t_on) = run(text, false, true);
+    let (off, _, t_off) = run(text, false, false);
+    assert_only_feeds_differ(&off, &on);
+    // The feed a printed line executes: an omitted F word means the last printed
+    // F word is still modal.
+    let feed_at = |needle: &str| -> f64 {
+        let mut active = base;
+        for l in on.lines() {
+            if let Some((_, f)) = l.rsplit_once(" F") {
+                if f.bytes().all(|b| b.is_ascii_digit()) {
+                    active = f.parse().unwrap();
+                }
+            }
+            if l.contains(" G1") && l.contains(needle) {
+                return active;
+            }
+        }
+        panic!("no move for {needle}:\n{on}")
+    };
+    for row in ["X-361.850 Y92.865", "X-299.021 Y92.855"] {
+        assert!(
+            feed_at(row) >= base - 0.5,
+            "the 62.8 mm row {row} runs at F{}:\n{}",
+            feed_at(row),
+            on
+        );
+    }
+    assert!(
+        feed_at("X-298.903 Y92.832") < base * 0.7,
+        "the tip fillet itself is not slowed:\n{}",
+        on
+    );
+    assert!(t_on > t_off, "the fillet must still cost time: {t_on} vs {t_off}");
+}
+
 #[test]
 fn pure_z_line_never_carries_a_reduced_feed() {
     // right angle, then a plunge (Z only), then the next XY cut

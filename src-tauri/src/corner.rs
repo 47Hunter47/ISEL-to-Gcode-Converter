@@ -18,7 +18,10 @@
 //! turn sits: a corner concentrates it at one point (the path a window away is
 //! straight), an arc spreads it (the path a window away turns the same amount).
 //! Corners get the angle profile; an arc gets ONE factor from its mean turn, so
-//! it runs at a steady feed instead of a different F on every point.
+//! it runs at a steady feed instead of a different F on every point. A turn whose
+//! steps each turn a few degrees is an arc even when the window walk flags every
+//! one of them as a corner, and a short move that commits depth is a plunge rather
+//! than a cut, so it ends a run instead of stitching two passes into one path.
 
 use crate::convert::parse_coord;
 use serde::{Deserialize, Serialize};
@@ -304,6 +307,7 @@ impl Group {
         let t: Vec<f64> = (0..n).map(|i| p.turn(p.cum[i])).collect();
         let mut factors = vec![1.0f64; lines.len()];
         let mut curve = vec![false; n];
+        let mut cand = vec![false; n];
         for i in 1..n - 1 {
             // A repeated point is the same corner again: the window walk looks
             // through it, so it must not be counted (or applied) twice.
@@ -323,32 +327,99 @@ impl Group {
                 .filter(|&b| b != 0.0 && (b > 0.0) == (t[i] > 0.0))
                 .fold(0.0f64, |m, b| m.max(b.abs()));
             if a > cp.spike_ratio * cont {
-                let f = factor_with(a, &cp.profile);
-                if f >= 1.0 - MIN_REDUCTION {
-                    continue;
-                }
-                plan.corners += 1;
-                // The two segments meeting at the corner run at the corner feed;
-                // the segments one further out climb back toward full feed by
-                // ramp_mix, so the feed steps down and up instead of jumping.
-                let half = 1.0 - (1.0 - f) * cp.ramp_mix;
-                for (s, w, ramp) in [
-                    (i as isize - 2, half, true),
-                    (i as isize - 1, f, false),
-                    (i as isize, f, false),
-                    (i as isize + 1, half, true),
-                ] {
-                    if s < 0 || s as usize >= factors.len() {
-                        continue;
-                    }
-                    let s = s as usize;
-                    if ramp && segment_len(&pts, s) > cp.ramp_max_seg_mm {
-                        continue;
-                    }
-                    factors[s] = factors[s].min(w);
-                }
+                cand[i] = true;
             } else {
                 curve[i] = true;
+            }
+        }
+        // A corner candidate that has neighbours is not one corner: the window
+        // walk looks from each of them into the same turn, so a chain of them is
+        // one turn seen many times. What tells a rounded turn from a sharp corner
+        // cut into fine steps is the turn of a single step (no window): a 90 deg
+        // corner cut in 0.1 mm steps turns 90 deg in one step, Mert's tip
+        // (r=0.59 mm, 0.13 mm steps) turns 6 deg per step. A chain with no such
+        // step is one curved section: it gets one factor from its own arc and its
+        // own total turn, and the long straight tangent to it keeps its feed —
+        // that straight is not part of the turn, it only touches it.
+        let raw = step_turns(&p.g);
+        let mut rounded = vec![false; n];
+        let mut i = 1;
+        while i < n - 1 {
+            if !cand[i] {
+                i += 1;
+                continue;
+            }
+            let mut last = i;
+            let mut k = i + 1;
+            while k < n - 1 {
+                if cand[k] {
+                    last = k;
+                } else if curve[k] || p.cum[k] - p.cum[last] >= cp.window_mm {
+                    break; // an arc vertex, or a straight that ends the turn
+                }
+                k += 1;
+            }
+            let (max_step, total) = raw[i..k]
+                .iter()
+                .fold((0.0f64, 0.0f64), |(m, s), &r| (m.max(r.abs()), s + r.abs()));
+            let arc = p.cum[k - 1] - p.cum[i];
+            if arc > 0.0
+                && total >= cp.min_turn_deg
+                && max_step < cp.spike_ratio * cp.min_turn_deg
+            {
+                // shortcut: total counts only the steps inside the chain, so the
+                // few degrees a tangent vertex adds are not in it; upgrade when a
+                // measured file shows that difference matters.
+                let f = factor_with(total, &cp.profile)
+                    .max(radius_factor(
+                        arc / total.to_radians(),
+                        cp.arc_full_radius_mm,
+                        cp.floor(),
+                    ));
+                if f < 1.0 - MIN_REDUCTION {
+                    plan.arcs += 1;
+                    let lo = i.saturating_sub(1);
+                    for s in lo..=(k - 1).min(factors.len() - 1) {
+                        let edge = s == lo || s == k - 1;
+                        if edge && segment_len(&pts, s) > cp.ramp_max_seg_mm {
+                            continue;
+                        }
+                        factors[s] = factors[s].min(f);
+                    }
+                }
+                for m in i..k {
+                    rounded[m] = true;
+                }
+            }
+            i = k.max(last + 1);
+        }
+        for i in 1..n - 1 {
+            if !cand[i] || rounded[i] {
+                continue;
+            }
+            let f = factor_with(t[i].abs(), &cp.profile);
+            if f >= 1.0 - MIN_REDUCTION {
+                continue;
+            }
+            plan.corners += 1;
+            // The two segments meeting at the corner run at the corner feed;
+            // the segments one further out climb back toward full feed by
+            // ramp_mix, so the feed steps down and up instead of jumping.
+            let half = 1.0 - (1.0 - f) * cp.ramp_mix;
+            for (s, w, ramp) in [
+                (i as isize - 2, half, true),
+                (i as isize - 1, f, false),
+                (i as isize, f, false),
+                (i as isize + 1, half, true),
+            ] {
+                if s < 0 || s as usize >= factors.len() {
+                    continue;
+                }
+                let s = s as usize;
+                if ramp && segment_len(&pts, s) > cp.ramp_max_seg_mm {
+                    continue;
+                }
+                factors[s] = factors[s].min(w);
             }
         }
         // A curved section gets ONE factor from its mean turn, applied to the
@@ -432,6 +503,8 @@ pub fn analyze_with(text: &str, params: &CornerParams) -> CornerPlan {
     let mut group = Group::default();
     // XY only: Z never participates in the geometry, it can only end a run.
     let mut last = (0.0f64, 0.0f64);
+    // Z is tracked only to recognise a jog whose real content is a Z step.
+    let mut last_z = 0.0f64;
     let mut processed: u64 = 0;
     for raw in text.lines() {
         let line = raw.trim();
@@ -448,15 +521,26 @@ pub fn analyze_with(text: &str, params: &CornerParams) -> CornerPlan {
             if let Some(v) = cc.get(&'Y') {
                 last.1 = *v;
             }
+            last_z = cc.get(&'Z').copied().unwrap_or(last_z);
         } else if line.starts_with("MOVEABS") {
             let cc = parse_coord(line, &['X', 'Y', 'Z']);
             let target = (
                 cc.get(&'X').copied().unwrap_or(last.0),
                 cc.get(&'Y').copied().unwrap_or(last.1),
             );
-            let xy_moved =
-                (target.0 - last.0).abs() > TOL_MM || (target.1 - last.1).abs() > TOL_MM;
-            if xy_moved {
+            let xy_step = (target.0 - last.0).hypot(target.1 - last.1);
+            let z_to = cc.get(&'Z').copied().unwrap_or(last_z);
+            // A move shorter than the analysis window that commits real depth is
+            // a plunge or a step-over, not a cut: at Mert's pass end the 0.1 mm jog
+            // carries a 0.1 mm Z step, and a cutting ramp commits far less depth
+            // per mm it travels in plane. The X/Y-repeated pure-Z plunge is the
+            // limiting case. Such a move must never stitch two passes into one run:
+            // a jog below the window lets the chord jump across it, so one pass end
+            // reads as a 180 deg reversal at both of its ends and the profile floor
+            // lands on the whole row on each side of it.
+            if xy_step > TOL_MM
+                && (xy_step >= p.window_mm || (z_to - last_z).abs() * 2.0 <= xy_step)
+            {
                 group.push(last, target, processed);
             } else if cc.contains_key(&'Z') {
                 // X/Y repeated with only Z moving: that is a plunge, not a zero
@@ -467,6 +551,7 @@ pub fn analyze_with(text: &str, params: &CornerParams) -> CornerPlan {
             // A duplicate point with no Z change is neither: it is skipped and the
             // run continues, so it cannot break a corner in two.
             last = target;
+            last_z = z_to;
         } else if line.starts_with("CWABS") || line.starts_with("CCWABS") {
             // An arc is one input line but many G1 moves in linearised output, so
             // it gets a single factor of its own, keyed by that line: a tight
@@ -478,6 +563,7 @@ pub fn analyze_with(text: &str, params: &CornerParams) -> CornerPlan {
                 cc.get(&'X').copied().unwrap_or(last.0),
                 cc.get(&'Y').copied().unwrap_or(last.1),
             );
+            last_z = cc.get(&'Z').copied().unwrap_or(last_z);
             let center = (
                 ij.get(&'I').copied().unwrap_or(0.0),
                 ij.get(&'J').copied().unwrap_or(0.0),
@@ -506,6 +592,22 @@ pub fn analyze_with(text: &str, params: &CornerParams) -> CornerPlan {
     }
     group.flush(&mut plan, &p);
     plan
+}
+
+/// Turn (degrees) at each vertex between the two segments that meet there, with
+/// no analysis window in it: a sharp edge turns its whole angle in one step, a
+/// rounded turn spreads the same degrees over its steps.
+fn step_turns(g: &[(f64, f64)]) -> Vec<f64> {
+    (0..g.len())
+        .map(|i| {
+            if i == 0 || i + 1 >= g.len() {
+                return 0.0;
+            }
+            let a = (g[i].1 - g[i - 1].1).atan2(g[i].0 - g[i - 1].0);
+            let b = (g[i + 1].1 - g[i].1).atan2(g[i + 1].0 - g[i].0);
+            ((b - a).to_degrees() + 180.0).rem_euclid(360.0) - 180.0
+        })
+        .collect()
 }
 
 fn segment_len(pts: &[(f64, f64)], s: usize) -> f64 {
