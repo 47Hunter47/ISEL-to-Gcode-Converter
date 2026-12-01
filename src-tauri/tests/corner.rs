@@ -1943,3 +1943,107 @@ fn reversal_program_only_changes_feed_words() {
     let feeds = f_values(&on);
     assert!(feeds.iter().any(|f| (*f - 1000.0 * 0.25).abs() < 1.0), "{:?}", feeds);
 }
+
+// ── 3D surface-scan mode ──────────────────────────────────────────────────
+
+/// ISEL program from an XYZ polyline (mm): line 1 = FASTABS to the start,
+/// line 2 = VEL, line 3+ = one MOVEABS per point, so segment s (pts[s] ->
+/// pts[s+1]) is input line s + 3, like prog().
+fn prog3(pts: &[(f64, f64, f64)]) -> String {
+    let mut s = format!(
+        "FASTABS X{:.0} Y{:.0} Z{:.0}\nVEL 16667\n",
+        pts[0].0 * 1000.0,
+        pts[0].1 * 1000.0,
+        pts[0].2 * 1000.0
+    );
+    for (x, y, z) in &pts[1..] {
+        s.push_str(&format!("MOVEABS X{:.0} Y{:.0} Z{:.0}\n", x * 1000.0, y * 1000.0, z * 1000.0));
+    }
+    s
+}
+
+/// A Z ridge walked with 0.2 mm steps: 200 steps up-slope then 200 down at
+/// dz/dxy = 0.75, so every step is simultaneous XYZ travel. The reversal
+/// lives entirely in Z: the XY projection is a straight line, so 2D mode
+/// slows nothing here and 3D mode must.
+fn ridge(dz: f64) -> Vec<(f64, f64, f64)> {
+    let mut v = vec![(0.0, 0.0, 0.0)];
+    for k in 1..=400 {
+        let x = k as f64 * 0.2;
+        let z = if k <= 200 { x * dz } else { (400.0 - k as f64) * 0.2 * dz };
+        v.push((x, 0.0, z));
+    }
+    v
+}
+
+#[test]
+fn a_steep_xyz_scan_is_planned_in_3d_and_its_z_reversal_slows() {
+    let p = analyze(&prog3(&ridge(0.75)));
+    assert!(p.scan3d, "400 simultaneous-XYZ steps must read as a scan");
+    // ridge vertex = pts[200]: segments 199 and 200 meet there
+    assert!(seg(&p, 199) < 0.9, "the Z reversal was not slowed (before): {:?}", seg(&p, 199));
+    assert!(seg(&p, 200) < 0.9, "the Z reversal was not slowed (after): {:?}", seg(&p, 200));
+
+    let text = prog3(&ridge(0.75));
+    let (on, logs, t_on) = run(&text, false, true);
+    let (off, _, t_off) = run(&text, false, false);
+    assert_only_feeds_differ(&off, &on);
+    assert!(t_on > t_off, "slowing the reversal must cost time: {} vs {}", t_on, t_off);
+    assert!(logs.iter().any(|l| l.contains("3D surface-scan mode")), "{:?}", logs);
+
+    // the same ridge with Z moving only 2 um per step (under Z_SYNC_MIN):
+    // effectively a 2.5D cut at constant depth — stays XY-only, and its XY
+    // projection is a straight line, so nothing slows.
+    let q = analyze(&prog3(&ridge(0.01)));
+    assert!(!q.scan3d, "constant-Z travel is not a scan");
+    assert!(q.factors.is_empty(), "flat Z slowed in XY: {:?}", q.factors);
+}
+
+#[test]
+fn a_scan_plan_is_orientation_blind() {
+    // one parametrisation, transformed in code: three sine periods walked at
+    // 0.2 mm steps, amplitude 1.5, wavelength 10 -> crest radius ~1.7 mm.
+    let scan: Vec<(f64, f64, f64)> = (0..=300)
+        .map(|i| {
+            let x = i as f64 * 0.2;
+            (x, 0.0, 1.5 * (std::f64::consts::TAU * x / 10.0).sin())
+        })
+        .collect();
+    let p = analyze(&prog3(&scan));
+    assert!(p.scan3d, "simultaneous-XYZ steps must read as a scan");
+    assert!(!p.factors.is_empty(), "a wavy surface must slow down: {:?}", p.factors);
+    assert!(p.factors.values().all(|&f| f < 1.0), "{:?}", p.factors);
+
+    // flip the surface in Z (mirror), and walk it backwards: same factors.
+    let m: Vec<(f64, f64, f64)> = scan.iter().map(|&(x, y, z)| (x, y, -z)).collect();
+    let q = analyze(&prog3(&m));
+    assert_eq!(q.scan3d, true);
+    let a = factor_seq(&p, 299);
+    let b = factor_seq(&q, 299);
+    assert!(max_diff(&a, &b) < 1e-12, "z-mirror changed the plan: {:?}", max_diff(&a, &b));
+
+    let mut rev = scan.clone();
+    rev.reverse();
+    let r = analyze(&prog3(&rev));
+    let c = factor_seq(&r, 299);
+    assert!(max_diff(&a, &c) < 1e-4, "reversal changed the plan: {:?}", max_diff(&a, &c));
+}
+
+#[test]
+fn a_contour_raster_with_depth_jogs_stays_xy_only() {
+    // 120 rows of 60 mm, each ending in the 1.ncp-style jog: 0.1 mm XY with a
+    // 0.15 mm Z step. Depth jogs are simultaneous-XYZ moves, but they are a
+    // minority (120 of 240) under the scan gate: this is a contour raster, and
+    // its XY behaviour (including the jog rule of v2.10.1) must not change.
+    let mut pts = vec![(0.0, 0.0, 0.0)];
+    for k in 0..120 {
+        let y = k as f64 * 0.2;
+        let zf = -(k as f64) * 0.15;
+        let (xa, xb) = if k % 2 == 0 { (60.0, 60.1) } else { (0.1, 0.0) };
+        pts.push((xa, y, zf));
+        pts.push((xb, y, zf - 0.15));
+    }
+    let p = analyze(&prog3(&pts));
+    assert!(!p.scan3d, "a jogged raster is not a scan");
+    assert!(p.factors.is_empty(), "jogged rows must keep their feed: {:?}", p.factors);
+}

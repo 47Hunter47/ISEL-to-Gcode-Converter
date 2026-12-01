@@ -22,6 +22,14 @@
 //! and the tests pin that it is orientation-blind: reflecting a path, or cutting
 //! the same circle clockwise instead of counter-clockwise, changes no factor.
 //!
+//! A file whose cutting steps mostly travel in Z as steeply as they travel in
+//! plane is a simultaneous-XYZ surface scan, not a contour program. Such files
+//! are measured in full 3D: turn, arc length and radius all include Z, a steep
+//! short step is a cut rather than a plunge, and a curved section's total comes
+//! from its raw step turns (a 3D bend has no single signed heading to unwrap).
+//! The mode is detected from the whole file's move statistics, so contour
+//! programs keep the XY-only geometry, the plunge rule and the goldens exactly.
+//!
 //! A sharp corner and a polyline arc both turn the direction; at a 1 mm chord a
 //! small arc turns as much as a corner does. What separates them is where the
 //! turn sits: a corner concentrates it at one point (the path a window away is
@@ -202,37 +210,45 @@ pub struct CornerPlan {
     pub factors: HashMap<u64, f64>,
     pub corners: usize,
     pub arcs: usize,
+    /// True when the file was planned as a simultaneous-XYZ surface scan (see
+    /// `is_scan`): the factors come from the 3D path, not the XY projection.
+    pub scan3d: bool,
 }
 
-/// One continuous XY machining run. `pts[0]` is the position before the first
-/// cutting move, so `lines[s]` is the input line of the move `pts[s] -> pts[s+1]`.
+/// One continuous machining run (XY, or XYZ in scan mode). `pts[0]` is the
+/// position before the first cutting move, so `lines[s]` is the input line of
+/// the move `pts[s] -> pts[s+1]`.
 #[derive(Default)]
 struct Group {
-    pts: Vec<(f64, f64)>,
+    pts: Vec<(f64, f64, f64)>,
     lines: Vec<u64>,
 }
 
 /// The run as a path parameterised by arc length, so a direction can be asked
 /// for at any distance along it — not only at the CAM's own vertices. That is
 /// what makes a 100 mm straight and a 0.3 mm polyline step comparable: "1 mm
-/// back" then always lands on the geometry itself.
+/// back" then always lands on the geometry itself. In 3D mode the arc length,
+/// the chords and the turn all include Z; in XY mode Z is carried but never
+/// enters a formula.
 struct Path {
-    g: Vec<(f64, f64)>,
+    g: Vec<(f64, f64, f64)>,
     /// cum[i] = arc length from the run's start to vertex i.
     cum: Vec<f64>,
     /// Chord half-length for turn/heading, from CornerParams.
     window: f64,
+    d3: bool,
 }
 
 impl Path {
-    fn new(g: Vec<(f64, f64)>, window: f64) -> Self {
+    fn new(g: Vec<(f64, f64, f64)>, window: f64, d3: bool) -> Self {
         let mut cum = Vec::with_capacity(g.len());
         cum.push(0.0);
         for i in 1..g.len() {
             let d = (g[i].0 - g[i - 1].0).hypot(g[i].1 - g[i - 1].1);
+            let d = if d3 { (g[i].2 - g[i - 1].2).hypot(d) } else { d };
             cum.push(cum[i - 1] + d);
         }
-        Path { g, cum, window }
+        Path { g, cum, window, d3 }
     }
 
     fn total(&self) -> f64 {
@@ -240,7 +256,7 @@ impl Path {
     }
 
     /// Point at arc length `s` (clamped to the run).
-    fn at(&self, s: f64) -> (f64, f64) {
+    fn at(&self, s: f64) -> (f64, f64, f64) {
         let s = s.clamp(0.0, self.total());
         if s <= 0.0 {
             return self.g[0];
@@ -250,11 +266,18 @@ impl Path {
         let (a, b) = (self.g[i], self.g[i + 1]);
         let seg = self.cum[i + 1] - self.cum[i];
         let f = if seg > 0.0 { (s - self.cum[i]) / seg } else { 0.0 };
-        (a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f)
+        (
+            a.0 + (b.0 - a.0) * f,
+            a.1 + (b.1 - a.1) * f,
+            if self.d3 { a.2 + (b.2 - a.2) * f } else { 0.0 },
+        )
     }
 
-    /// Signed direction change (degrees, + = left) at arc length `s`, from the
-    /// chord `window` behind to the chord `window` ahead.
+    /// Direction change (degrees) at arc length `s`, from the chord `window`
+    /// behind to the chord `window` ahead. XY mode: signed (+ = left). 3D mode:
+    /// unsigned — a spatial bend has no single side, and every classifier use
+    /// takes |turn| anyway, which is also what keeps the 3D plan orientation-
+    /// blind (mirror and reversal produce the same angles).
     fn turn(&self, s: f64) -> f64 {
         let b = self.at(s - self.window);
         let p = self.at(s);
@@ -262,6 +285,15 @@ impl Path {
         let (ax, ay) = (p.0 - b.0, p.1 - b.1);
         let (bx, by) = (a.0 - p.0, a.1 - p.1);
         let (la, lb) = (ax.hypot(ay), bx.hypot(by));
+        if self.d3 {
+            let (az, bz) = (p.2 - b.2, a.2 - p.2);
+            let (la, lb) = (la.hypot(az), lb.hypot(bz));
+            if la <= TOL_MM || lb <= TOL_MM {
+                return 0.0; // no direction on one side: run end or a degenerate point
+            }
+            let (cx, cy, cz) = (ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx);
+            return cx.hypot(cy).hypot(cz).atan2(ax * bx + ay * by + az * bz).to_degrees();
+        }
         if la <= TOL_MM || lb <= TOL_MM {
             return 0.0; // no direction on one side: run end or a degenerate point
         }
@@ -270,7 +302,9 @@ impl Path {
 
     /// Heading (degrees) at arc length `s`, over a short chord. The difference
     /// between two headings is the turn of the path between them — counted once,
-    /// unlike summing per-vertex window turns, whose windows overlap.
+    /// unlike summing per-vertex window turns, whose windows overlap. XY mode
+    /// only: 3D sections total their raw step turns instead (no signed heading
+    /// exists in space).
     fn heading(&self, s: f64) -> f64 {
         let b = self.at(s - self.window);
         let a = self.at(s + self.window);
@@ -280,19 +314,20 @@ impl Path {
 
 /// Classification copy of the run: quantised to the machine's step, so CAM
 /// rounding (0.001 mm) cannot show up as geometry. The output never sees this.
-fn snap(g: &[(f64, f64)]) -> Vec<(f64, f64)> {
+fn snap(g: &[(f64, f64, f64)], d3: bool) -> Vec<(f64, f64, f64)> {
     g.iter()
-        .map(|&(x, y)| {
+        .map(|&(x, y, z)| {
             (
                 (x / SNAP_MM).round() * SNAP_MM,
                 (y / SNAP_MM).round() * SNAP_MM,
+                if d3 { (z / SNAP_MM).round() * SNAP_MM } else { 0.0 },
             )
         })
         .collect()
 }
 
 impl Group {
-    fn push(&mut self, from: (f64, f64), to: (f64, f64), line: u64) {
+    fn push(&mut self, from: (f64, f64, f64), to: (f64, f64, f64), line: u64) {
         if self.pts.is_empty() {
             self.pts.push(from);
         }
@@ -309,13 +344,13 @@ impl Group {
     /// arcs read 22° per window). What separates them is *where* the turn sits:
     /// a corner is concentrated at one vertex, so the path a window away is
     /// straight; an arc turns a similar amount at the window point too.
-    fn flush(&mut self, plan: &mut CornerPlan, cp: &CornerParams) {
+    fn flush(&mut self, plan: &mut CornerPlan, cp: &CornerParams, d3: bool) {
         let pts = std::mem::take(&mut self.pts);
         let lines = std::mem::take(&mut self.lines);
         if pts.len() < 3 || lines.len() < 2 {
             return;
         }
-        let p = Path::new(snap(&pts), cp.window_mm);
+        let p = Path::new(snap(&pts, d3), cp.window_mm, d3);
         let n = p.g.len();
         let t: Vec<f64> = (0..n).map(|i| p.turn(p.cum[i])).collect();
         let mut factors = vec![1.0f64; lines.len()];
@@ -354,7 +389,7 @@ impl Group {
         // step is one curved section: it gets one factor from its own arc and its
         // own total turn, and the long straight tangent to it keeps its feed —
         // that straight is not part of the turn, it only touches it.
-        let raw = step_turns(&p.g);
+        let raw = step_turns(&p.g, d3);
         let mut rounded = vec![false; n];
         let mut i = 1;
         while i < n - 1 {
@@ -394,7 +429,7 @@ impl Group {
                     let lo = i.saturating_sub(1);
                     for s in lo..=(k - 1).min(factors.len() - 1) {
                         let edge = s == lo || s == k - 1;
-                        if edge && segment_len(&pts, s) > cp.ramp_max_seg_mm {
+                        if edge && segment_len(&pts, s, d3) > cp.ramp_max_seg_mm {
                             continue;
                         }
                         factors[s] = factors[s].min(f);
@@ -429,7 +464,7 @@ impl Group {
                     continue;
                 }
                 let s = s as usize;
-                if ramp && segment_len(&pts, s) > cp.ramp_max_seg_mm {
+                if ramp && segment_len(&pts, s, d3) > cp.ramp_max_seg_mm {
                     continue;
                 }
                 factors[s] = factors[s].min(w);
@@ -457,16 +492,22 @@ impl Group {
             // window turns would count the same degrees three times over, since
             // those windows overlap.
             let len = p.cum[end] - p.cum[start];
-            // Unwrap successive local headings: a closed circle turns 360 deg,
-            // which endpoint-only normalization aliases to zero.
-            let headings: Vec<f64> = (start..=end)
-                .map(|k| p.heading(p.cum[k]))
-                .collect();
-            let signed_total: f64 = headings
-                .windows(2)
-                .map(|w| ((w[1] - w[0] + 180.0).rem_euclid(360.0)) - 180.0)
-                .sum();
-            let total = signed_total.abs();
+            // XY: unwrap successive local headings — a closed circle turns 360
+            // deg, which endpoint-only normalization aliases to zero. 3D: no
+            // signed heading exists in space; the sum of raw step turns counts
+            // each degree once and adds up a reversal in Z too.
+            let total = if d3 {
+                (start..=end).map(|k| raw[k].abs()).sum::<f64>()
+            } else {
+                let headings: Vec<f64> = (start..=end)
+                    .map(|k| p.heading(p.cum[k]))
+                    .collect();
+                let signed_total: f64 = headings
+                    .windows(2)
+                    .map(|w| ((w[1] - w[0] + 180.0).rem_euclid(360.0)) - 180.0)
+                    .sum();
+                signed_total.abs()
+            };
             let r = if total > 1e-6 { len / total.to_radians() } else { f64::INFINITY };
             // A curve never runs slower than a sharp corner that turns the same
             // total amount: rounding a corner must not make it slower than the
@@ -482,7 +523,7 @@ impl Group {
                 let lo = start.saturating_sub(1);
                 for s in lo..=end.min(factors.len() - 1) {
                     let edge = s == lo || s == end;
-                    if edge && segment_len(&pts, s) > cp.ramp_max_seg_mm {
+                    if edge && segment_len(&pts, s, d3) > cp.ramp_max_seg_mm {
                         continue;
                     }
                     factors[s] = factors[s].min(f);
@@ -508,16 +549,17 @@ pub fn analyze(text: &str) -> CornerPlan {
 pub fn analyze_with(text: &str, params: &CornerParams) -> CornerPlan {
     let p = params.cleaned();
     let floor = p.floor();
+    let d3 = is_scan(text, &p);
     let mut plan = CornerPlan {
         factors: HashMap::new(),
         corners: 0,
         arcs: 0,
+        scan3d: d3,
     };
     let mut group = Group::default();
-    // XY only: Z never participates in the geometry, it can only end a run.
-    let mut last = (0.0f64, 0.0f64);
-    // Z is tracked only to recognise a jog whose real content is a Z step.
-    let mut last_z = 0.0f64;
+    // XY mode: Z never participates in the geometry, it can only end a run.
+    // Scan mode (see `is_scan`, or the module doc) measures the full 3D path.
+    let mut last = (0.0f64, 0.0f64, 0.0f64);
     let mut processed: u64 = 0;
     for raw in text.lines() {
         let line = raw.trim();
@@ -526,7 +568,7 @@ pub fn analyze_with(text: &str, params: &CornerParams) -> CornerPlan {
         }
         processed += 1;
         if line.starts_with("FASTABS") {
-            group.flush(&mut plan, &p);
+            group.flush(&mut plan, &p, d3);
             let cc = parse_coord(line, &['X', 'Y', 'Z']);
             if let Some(v) = cc.get(&'X') {
                 last.0 = *v;
@@ -534,15 +576,17 @@ pub fn analyze_with(text: &str, params: &CornerParams) -> CornerPlan {
             if let Some(v) = cc.get(&'Y') {
                 last.1 = *v;
             }
-            last_z = cc.get(&'Z').copied().unwrap_or(last_z);
+            if let Some(v) = cc.get(&'Z') {
+                last.2 = *v;
+            }
         } else if line.starts_with("MOVEABS") {
             let cc = parse_coord(line, &['X', 'Y', 'Z']);
             let target = (
                 cc.get(&'X').copied().unwrap_or(last.0),
                 cc.get(&'Y').copied().unwrap_or(last.1),
+                cc.get(&'Z').copied().unwrap_or(last.2),
             );
             let xy_step = (target.0 - last.0).hypot(target.1 - last.1);
-            let z_to = cc.get(&'Z').copied().unwrap_or(last_z);
             // A move shorter than the analysis window that commits real depth is
             // a plunge or a step-over, not a cut: at Mert's pass end the 0.1 mm jog
             // carries a 0.1 mm Z step, and a cutting ramp commits far less depth
@@ -550,12 +594,15 @@ pub fn analyze_with(text: &str, params: &CornerParams) -> CornerPlan {
             // limiting case. Such a move must never stitch two passes into one run:
             // a jog below the window lets the chord jump across it, so one pass end
             // reads as a 180 deg reversal at both of its ends and the profile floor
-            // lands on the whole row on each side of it.
+            // lands on the whole row on each side of it. In scan mode there is no
+            // step-over: the steep short step IS the cutting path, so it pushes.
             if xy_step > TOL_MM
-                && (xy_step >= p.window_mm || (z_to - last_z).abs() * 2.0 <= xy_step)
+                && (d3
+                    || xy_step >= p.window_mm
+                    || (target.2 - last.2).abs() * 2.0 <= xy_step)
             {
                 group.push(last, target, processed);
-            } else if cc.contains_key(&'Z') && (z_to - last_z).abs() > TOL_MM {
+            } else if cc.contains_key(&'Z') && (target.2 - last.2).abs() > TOL_MM {
                 // X/Y repeated with only Z moving: that is a plunge, not a zero
                 // length cut. It must never inherit a corner feed (the converter
                 // times it in 3D), so the run ends here. An unchanged Z word is
@@ -568,9 +615,9 @@ pub fn analyze_with(text: &str, params: &CornerParams) -> CornerPlan {
                 // step-over, not a dive; a retract (Z up) or a level change at
                 // a rapid (FASTABS reopens the run with no prior line) never
                 // triggers it.
-                let diving = xy_step <= TOL_MM && z_to - last_z < 0.0;
+                let diving = xy_step <= TOL_MM && target.2 - last.2 < 0.0;
                 let park_line = group.lines.last().copied();
-                group.flush(&mut plan, &p);
+                group.flush(&mut plan, &p, d3);
                 if diving {
                     if let Some(line) = park_line {
                         let f = plan
@@ -586,19 +633,18 @@ pub fn analyze_with(text: &str, params: &CornerParams) -> CornerPlan {
             // A duplicate point with no Z change is neither: it is skipped and the
             // run continues, so it cannot break a corner in two.
             last = target;
-            last_z = z_to;
         } else if line.starts_with("CWABS") || line.starts_with("CCWABS") {
             // An arc is one input line but many G1 moves in linearised output, so
             // it gets a single factor of its own, keyed by that line: a tight
             // rounded U-turn must slow down even in G1 mode.
-            group.flush(&mut plan, &p);
+            group.flush(&mut plan, &p, d3);
             let cc = parse_coord(line, &['X', 'Y', 'Z']);
             let ij = parse_coord(line, &['I', 'J']);
             let end = (
                 cc.get(&'X').copied().unwrap_or(last.0),
                 cc.get(&'Y').copied().unwrap_or(last.1),
             );
-            last_z = cc.get(&'Z').copied().unwrap_or(last_z);
+            let arc_z = cc.get(&'Z').copied().unwrap_or(last.2);
             let center = (
                 ij.get(&'I').copied().unwrap_or(0.0),
                 ij.get(&'J').copied().unwrap_or(0.0),
@@ -642,9 +688,9 @@ pub fn analyze_with(text: &str, params: &CornerParams) -> CornerPlan {
                     plan.arcs += 1;
                 }
             }
-            last = end;
+            last = (end.0, end.1, arc_z);
         } else if line.starts_with("SPINDLE ") {
-            group.flush(&mut plan, &p);
+            group.flush(&mut plan, &p, d3);
         } else if line.starts_with("VEL") {
             // VEL deliberately does not split: the factors are relative to whatever
             // feed is in force when the line is emitted, so the geometry (and the
@@ -653,29 +699,100 @@ pub fn analyze_with(text: &str, params: &CornerParams) -> CornerPlan {
             // Any other command (tool change, plane, end of program, an ISEL code
             // this build does not know) ends the run: two XY moves are never
             // bridged across a command whose meaning is not understood.
-            group.flush(&mut plan, &p);
+            group.flush(&mut plan, &p, d3);
         }
     }
-    group.flush(&mut plan, &p);
+    group.flush(&mut plan, &p, d3);
     plan
+}
+
+/// Minimum XY step length (mm) with real Z motion for a move to count as
+/// simultaneous-XYZ travel. Above the CAM's 0.001 mm coordinate rounding.
+const Z_SYNC_MIN: f64 = 0.003;
+
+/// Minimum slope (dz per XY mm) for a step to count as simultaneous-XYZ
+/// travel. ~5.7 deg: under it the XY projection already carries the path
+/// direction within 6 deg and Z adds nothing the 2D geometry would miss.
+const Z_SYNC_RATIO: f64 = 0.1;
+
+/// Minimum simultaneous steps before a file may switch to 3D scan mode. Below
+/// it a program is a test fixture or a short ramp, and its individual moves
+/// must not flip the file's geometry.
+const SCAN_MIN_SYNC: usize = 200;
+
+/// Detect a simultaneous-XYZ surface scan from whole-file move statistics. A
+/// scan step is a sub-window XY step that also carries real Z motion
+/// (`xy_step < window` and `|dz| > max(Z_SYNC_MIN, Z_SYNC_RATIO * xy_step)`);
+/// the file is a scan when at least `SCAN_MIN_SYNC` such steps exist and they
+/// are at least 60 % of all XY-moving MOVEABS lines. Contour programs stay
+/// XY-only: their rows cut at constant Z (dz = 0), Z moves live in pure-Z
+/// dives or shallow ramps, and a depth jog, even a steep one, is a minority
+/// against the rows it steps over — so the XY geometry and the goldens are
+/// untouched. shortcut: the decision is file-wide; move to per-run detection
+/// when a measured half contour, half scan file shows it matters.
+fn is_scan(text: &str, p: &CornerParams) -> bool {
+    let mut pos = (0.0f64, 0.0f64, 0.0f64);
+    let mut sync: usize = 0;
+    let mut xy_moves: usize = 0;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with(';') {
+            continue;
+        }
+        let cc = parse_coord(line, &['X', 'Y', 'Z']);
+        let next = (
+            cc.get(&'X').copied().unwrap_or(pos.0),
+            cc.get(&'Y').copied().unwrap_or(pos.1),
+            cc.get(&'Z').copied().unwrap_or(pos.2),
+        );
+        if line.starts_with("MOVEABS") {
+            let xy = (next.0 - pos.0).hypot(next.1 - pos.1);
+            if xy > TOL_MM {
+                xy_moves += 1;
+                if xy < p.window_mm && (next.2 - pos.2).abs() > Z_SYNC_MIN.max(Z_SYNC_RATIO * xy) {
+                    sync += 1;
+                }
+            }
+        }
+        if line.starts_with("MOVEABS")
+            || line.starts_with("FASTABS")
+            || line.starts_with("CWABS")
+            || line.starts_with("CCWABS")
+        {
+            pos = next;
+        }
+    }
+    sync >= SCAN_MIN_SYNC && sync * 5 >= xy_moves * 3
 }
 
 /// Turn (degrees) at each vertex between the two segments that meet there, with
 /// no analysis window in it: a sharp edge turns its whole angle in one step, a
-/// rounded turn spreads the same degrees over its steps.
-fn step_turns(g: &[(f64, f64)]) -> Vec<f64> {
+/// rounded turn spreads the same degrees over its steps. 3D mode: unsigned
+/// angle between the two 3D segments (no signed side exists in space).
+fn step_turns(g: &[(f64, f64, f64)], d3: bool) -> Vec<f64> {
     (0..g.len())
         .map(|i| {
             if i == 0 || i + 1 >= g.len() {
                 return 0.0;
             }
             let a = (g[i].1 - g[i - 1].1).atan2(g[i].0 - g[i - 1].0);
+            if d3 {
+                let (ux, uy, uz) = (g[i].0 - g[i - 1].0, g[i].1 - g[i - 1].1, g[i].2 - g[i - 1].2);
+                let (vx, vy, vz) = (g[i + 1].0 - g[i].0, g[i + 1].1 - g[i].1, g[i + 1].2 - g[i].2);
+                let (cx, cy, cz) = (uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx);
+                return cx.hypot(cy).hypot(cz).atan2(ux * vx + uy * vy + uz * vz).to_degrees();
+            }
             let b = (g[i + 1].1 - g[i].1).atan2(g[i + 1].0 - g[i].0);
             ((b - a).to_degrees() + 180.0).rem_euclid(360.0) - 180.0
         })
         .collect()
 }
 
-fn segment_len(pts: &[(f64, f64)], s: usize) -> f64 {
-    (pts[s + 1].0 - pts[s].0).hypot(pts[s + 1].1 - pts[s].1)
+fn segment_len(pts: &[(f64, f64, f64)], s: usize, d3: bool) -> f64 {
+    let d = (pts[s + 1].0 - pts[s].0).hypot(pts[s + 1].1 - pts[s].1);
+    if d3 {
+        (pts[s + 1].2 - pts[s].2).hypot(d)
+    } else {
+        d
+    }
 }

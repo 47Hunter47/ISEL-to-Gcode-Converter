@@ -583,6 +583,9 @@ pub fn convert_file_with_ratio(
             plan.arcs,
             plan.factors.len()
         ));
+        if plan.scan3d {
+            log("3D surface-scan mode: turns are measured on the XYZ path, not the XY projection");
+        }
         Some(plan.factors)
     } else {
         None
