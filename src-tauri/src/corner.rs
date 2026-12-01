@@ -13,6 +13,15 @@
 //! and because the chord follows the path rather than the CAM's vertices, a
 //! 100 mm straight and a 0.3 mm polyline step are measured the same way.
 //!
+//! The radius that decides a feed is the radius of the **commanded XY toolpath**,
+//! not of the CAD contour. With cutter compensation a mirror pair of part edges
+//! runs at two different radii — an outside corner at part radius + cutter
+//! radius, an inside corner at part radius - cutter radius — so the concave side
+//! of a pocket is legitimately slower than the convex side of the same part. The
+//! analyser cannot reconstruct the nominal contour (it has no cutter diameter),
+//! and the tests pin that it is orientation-blind: reflecting a path, or cutting
+//! the same circle clockwise instead of counter-clockwise, changes no factor.
+//!
 //! A sharp corner and a polyline arc both turn the direction; at a 1 mm chord a
 //! small arc turns as much as a corner does. What separates them is where the
 //! turn sits: a corner concentrates it at one point (the path a window away is
@@ -594,8 +603,39 @@ pub fn analyze_with(text: &str, params: &CornerParams) -> CornerPlan {
                 ij.get(&'I').copied().unwrap_or(0.0),
                 ij.get(&'J').copied().unwrap_or(0.0),
             );
-            let r = (last.0 - center.0).hypot(last.1 - center.1);
-            if r > TOL_MM {
+            let start = last;
+            let r = (start.0 - center.0).hypot(start.1 - center.1);
+            let r_end = (end.0 - center.0).hypot(end.1 - center.1);
+            // The I/J centre has to be the centre of THIS block's arc. An
+            // endpoint that is not on that circle is not a circular arc — the
+            // engine draws the start-radius circle and then jumps to the
+            // endpoint — so no curvature feed is claimed for it rather than a
+            // plausible-looking factor invented from half the geometry.
+            let circular = (r_end - r).abs() <= (r * 0.01).max(TOL_MM);
+            // The same window turn every polyline arc is judged by: a chord of
+            // `window_mm` on a circle of radius r turns w/r radians, and an arc
+            // whose own sweep is shorter cannot turn more than it sweeps. Below
+            // `min_turn_deg` the classifier calls it a straight line, so one
+            // CWABS block must not be slowed where the same geometry linearised
+            // into MOVEABS points stays at full feed.
+            let sweep_deg = {
+                let a0 = (start.1 - center.1).atan2(start.0 - center.0);
+                let mut a1 = (end.1 - center.1).atan2(end.0 - center.0);
+                if line.starts_with("CWABS") {
+                    if a1 >= a0 {
+                        a1 -= std::f64::consts::TAU;
+                    }
+                } else if a1 <= a0 {
+                    a1 += std::f64::consts::TAU;
+                }
+                (a1 - a0).abs().to_degrees()
+            };
+            let turn_deg = if r > TOL_MM {
+                (p.window_mm / r).to_degrees().min(sweep_deg)
+            } else {
+                0.0
+            };
+            if r > TOL_MM && circular && turn_deg > p.min_turn_deg {
                 let f = radius_factor(r, p.arc_full_radius_mm, floor);
                 if f < 1.0 - MIN_REDUCTION {
                     plan.factors.insert(processed, f);

@@ -647,7 +647,7 @@ fn linearised_arc_after_a_corner_starts_at_base_feed() {
     // an arc polyline prints no F of its own: the restore rides on its first
     // line, so the whole arc cannot inherit the corner feed
     let text = "VEL 16667\nMOVEABS X0 Y0 Z-1000\nMOVEABS X10000 Y0 Z-1000\n\
-MOVEABS X10000 Y10000 Z-1000\nCWABS X20000 Y10000 I15000 J10000\n";
+MOVEABS X10000 Y10000 Z-1000\nCWABS X18000 Y10000 I14000 J10000\n";
     let (on, _, _) = run(text, false, true);
     let (off, _, _) = run(text, false, false);
     assert_only_feeds_differ(&off, &on);
@@ -655,12 +655,12 @@ MOVEABS X10000 Y10000 Z-1000\nCWABS X20000 Y10000 I15000 J10000\n";
     let lines: Vec<&str> = on.lines().collect();
     let corner = lines.iter().position(|l| l.contains("Y10.000")).unwrap();
     assert_eq!(lines[corner - 1].matches(" F400").count(), 1, "corner line");
-    // The arc (r = 5 mm) now carries its own factor, sqrt(5/15) = 0.58, printed
+    // The arc (r = 4 mm) carries its own factor, sqrt(4/15) = 0.52, printed
     // once on its first G1 line; the corner's F400 must not leak into it.
     let first_arc = lines[corner + 1];
     assert!(first_arc.contains(" G1 X"), "{}", first_arc);
     assert!(
-        first_arc.ends_with(" F577"),
+        first_arc.ends_with(" F516"),
         "arc runs at its own curvature feed: {}",
         first_arc
     );
@@ -1585,4 +1585,361 @@ fn the_move_parking_the_tool_over_a_dive_point_halves_its_feed() {
     let jog = "VEL 16667\nMOVEABS X0 Y0 Z0\nMOVEABS X50000 Y0 Z0\n\
                MOVEABS X50100 Y0 Z-100\nMOVEABS X0 Y0 Z-100\n";
     assert!(analyze(jog).factors.is_empty(), "a jog is not a dive: {:?}", analyze(jog).factors);
+}
+
+// ── arc symmetry, arc representation, and 180° turns ───────────────────────
+//
+// The analyser sees the commanded XY toolpath, never the nominal CAD contour:
+// an arc cut with cutter compensation appears at its *toolpath* radius (outer
+// corner: part radius + cutter radius, inner corner: part radius - cutter
+// radius), so a mirror pair of part edges has two different radii and two
+// different factors. That is geometry, not orientation — the tests below pin
+// that the algorithm itself is orientation-blind.
+
+/// Mirrored across y = 0. Reflection keeps every segment length, so any factor
+/// difference between a path and its reflection is the algorithm's, not the
+/// geometry's.
+fn reflect(pts: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    pts.iter().map(|&(x, y)| (x, -y)).collect()
+}
+
+/// Semicircle (0,0) -> (2r,0) bulging +y, `n` segments.
+fn semi(r: f64, n: usize) -> Vec<(f64, f64)> {
+    (0..=n)
+        .map(|i| {
+            let a = std::f64::consts::PI * i as f64 / n as f64;
+            (r - r * a.cos(), r * a.sin())
+        })
+        .collect()
+}
+
+/// Quarter arc of radius r from the origin heading +x, turning left (or right),
+/// with 10 mm straights exactly tangent at both ends: points and tangents come
+/// from one parametrisation, so nothing here is an accidental corner.
+fn quarter_with_tangents(r: f64, n: usize, left: bool) -> Vec<(f64, f64)> {
+    let s = if left { 1.0 } else { -1.0 };
+    let p = |t: f64| (r * t.sin(), s * (r - r * t.cos()));
+    let d = |t: f64| (t.cos(), s * t.sin());
+    let mut v = vec![(-10.0, 0.0), (0.0, 0.0)];
+    for i in 1..=n {
+        v.push(p(std::f64::consts::FRAC_PI_2 * i as f64 / n as f64));
+    }
+    let (ex, ey) = *v.last().unwrap();
+    let (dx, dy) = d(std::f64::consts::FRAC_PI_2);
+    v.push((ex + 10.0 * dx, ey + 10.0 * dy));
+    v
+}
+
+/// Every segment's factor, in path order.
+fn factor_seq(p: &CornerPlan, n: usize) -> Vec<f64> {
+    (0..n).map(|s| seg(p, s)).collect()
+}
+
+fn max_diff(a: &[f64], b: &[f64]) -> f64 {
+    assert_eq!(a.len(), b.len(), "paths must have the same segment count");
+    a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f64, f64::max)
+}
+
+/// The feed factor the radius rule gives a curve of radius r.
+fn radius_rule(r: f64) -> f64 {
+    let cp = CornerParams::default();
+    let floor = cp.profile.iter().map(|&(_, f)| f).fold(1.0f64, f64::min);
+    if r >= cp.arc_full_radius_mm {
+        1.0
+    } else {
+        (r / cp.arc_full_radius_mm).sqrt().clamp(floor, 1.0)
+    }
+}
+
+/// Native arc: one CWABS/CCWABS block drawing a semicircle of radius r from
+/// (0,0), centre (r,0), ending at (2r,0).
+fn native_arc(r: f64, cw: bool) -> String {
+    format!(
+        "VEL 16667\nMOVEABS X0 Y0 Z-100\n{}ABS X{:.0} Y0 I{:.0} J0\n",
+        if cw { "CW" } else { "CCW" },
+        r * 2000.0,
+        r * 1000.0
+    )
+}
+
+#[test]
+fn mirrored_paths_get_identical_factors() {
+    // polyline semicircles, both traversal directions
+    for r in [0.5, 1.5, 4.0, 8.0, 20.0] {
+        let up = semi(r, 40);
+        let down = reflect(&up);
+        let (a, b) = (analyze(&prog(&up)), analyze(&prog(&down)));
+        let d = max_diff(&factor_seq(&a, 40), &factor_seq(&b, 40));
+        assert!(d < 1e-12, "r={} mirror changed a factor by {}", r, d);
+        // reversed traversal: same factors at the same places
+        let mut rev = up.clone();
+        rev.reverse();
+        let c = analyze(&prog(&rev));
+        // reversing changes only the order the arc lengths are summed in, so
+        // a few 1e-16 of float difference is expected and harmless
+        let d = max_diff(&factor_seq(&a, 40), &factor_seq(&c, 40));
+        assert!(d < 1e-4, "r={} reversal changed a factor by {}", r, d);
+        assert_eq!((a.corners, a.arcs), (c.corners, c.arcs), "r={}", r);
+    }
+
+    // quarter arcs with tangent straights: left turn vs right turn vs reflection
+    for r in [1.5, 3.0, 8.0] {
+        let left = quarter_with_tangents(r, 30, true);
+        let right = quarter_with_tangents(r, 30, false);
+        let flipped = reflect(&left);
+        let n = left.len() - 1;
+        let (a, b, c) = (analyze(&prog(&left)), analyze(&prog(&right)), analyze(&prog(&flipped)));
+        let fa = factor_seq(&a, n);
+        assert!(max_diff(&fa, &factor_seq(&b, n)) < 1e-12, "r={} left/right differ", r);
+        assert!(max_diff(&fa, &factor_seq(&c, n)) < 1e-12, "r={} reflection differs", r);
+        // and the tangents keep full feed on both sides of the arc
+        assert_eq!(fa[0], 1.0, "r={} entry straight slowed", r);
+        assert_eq!(fa[n - 1], 1.0, "r={} exit straight slowed", r);
+    }
+}
+
+#[test]
+fn native_cw_and_ccw_arcs_are_symmetric() {
+    // the same circle, both directions: one factor, the radius rule's, and
+    // never a direction-dependent one
+    for r in [1.5, 3.0, 4.0] {
+        let want = radius_rule(r);
+        for cw in [false, true] {
+            let p = analyze(&native_arc(r, cw));
+            let f = p.factors.get(&3).copied().expect("the arc is reduced");
+            assert!((f - want).abs() < 1e-9, "r={} cw={}: {} vs {}", r, cw, f, want);
+            assert_eq!(p.factors.len(), 1, "one factor for the whole arc");
+            assert_eq!((p.corners, p.arcs), (0, 1));
+        }
+    }
+    let a = analyze(&native_arc(3.0, false));
+    let b = analyze(&native_arc(3.0, true));
+    assert_eq!(a.factors.get(&3), b.factors.get(&3));
+}
+
+#[test]
+fn native_and_polyline_arcs_agree_where_both_are_reduced() {
+    // Same toolpath radius, two representations. Above the noise floor the two
+    // must land on the same factor: the polyline's discretisation may only
+    // shift it slightly (measured: 0.548 vs 0.549 at the boundary).
+    for r in [1.5, 2.7, 3.0, 4.0, 4.5] {
+        let nat = analyze(&native_arc(r, false));
+        let poly = analyze(&prog(&semi(r, 60)));
+        let nf = nat.factors.values().copied().fold(1.0f64, f64::min);
+        let pf = poly.factors.values().copied().fold(1.0f64, f64::min);
+        // Below r = 2 the polyline's 0.16 mm steps sit close to the 0.01 mm
+        // classification grid, so it reads the curvature a few percent high
+        // (0.316 vs 0.354). The agreement is what matters, not the last digit.
+        assert!(
+            (nf - pf).abs() < 0.05,
+            "r={}: native {:.3} vs polyline {:.3} — same geometry, two answers",
+            r, nf, pf
+        );
+    }
+}
+
+#[test]
+fn arc_reduction_stops_at_the_window_turn_floor_in_both_representations() {
+    // `min_turn_deg` is a property of the *geometry*, so it must decide for a
+    // CWABS block exactly as it decides for the same arc linearised. A window
+    // chord of w on a circle of radius r turns w/r radians; the first radius
+    // that falls under the floor keeps full feed in both representations.
+    let cp = CornerParams::default();
+    let boundary = cp.window_mm / cp.min_turn_deg.to_radians();
+    assert!(boundary > 4.0 && boundary < 6.0, "boundary {}", boundary);
+
+    for (r, reduced) in [(boundary - 0.5, true), (boundary + 0.5, false)] {
+        let nat = analyze(&native_arc(r, false));
+        let poly = analyze(&prog(&semi(r, 60)));
+        let nf = nat.factors.values().copied().fold(1.0f64, f64::min);
+        let pf = poly.factors.values().copied().fold(1.0f64, f64::min);
+        if reduced {
+            assert!(nf < 1.0 && pf < 1.0, "r={} must be reduced ({} / {})", r, nf, pf);
+        } else {
+            assert_eq!(nf, 1.0, "r={} is under the floor: native still slowed it", r);
+            assert_eq!(pf, 1.0, "r={} is under the floor: polyline slowed it", r);
+        }
+    }
+    // a broad semicircle stays at full feed in both representations
+    for r in [8.0, 10.0, 20.0, 40.0] {
+        let nat = analyze(&native_arc(r, false));
+        let poly = analyze(&prog(&semi(r, 60)));
+        assert!(nat.factors.is_empty(), "r={}: native has factors", r);
+        assert!(poly.factors.is_empty(), "r={}: polyline has factors", r);
+    }
+}
+
+#[test]
+fn non_circular_and_degenerate_arc_blocks_get_no_curvature_factor() {
+    // endpoint not on the I/J circle: the engine draws the start-radius circle
+    // and then jumps to the endpoint, so claiming a curvature feed for it would
+    // be inventing geometry. No factor, and no arc counted.
+    let mismatch = analyze("VEL 16667\nMOVEABS X0 Y0 Z-100\nCCWABS X8000 Y3000 I4000 J0\n");
+    assert!(mismatch.factors.is_empty(), "{:?}", mismatch.factors);
+    assert_eq!(mismatch.arcs, 0);
+    // zero radius: nothing to measure
+    let zero = analyze("VEL 16667\nMOVEABS X0 Y0 Z-100\nCCWABS X0 Y0 I0 J0\n");
+    assert!(zero.factors.is_empty(), "{:?}", zero.factors);
+    // the same block with the endpoint on the circle is still reduced
+    let ok = analyze("VEL 16667\nMOVEABS X0 Y0 Z-100\nCCWABS X8000 Y0 I4000 J0\n");
+    assert_eq!(ok.factors.len(), 1);
+    // an arc turns no more than it sweeps: a 5 deg fillet is a straight line to
+    // the classifier, exactly as the same fillet linearised into points is
+    let short = analyze("VEL 16667\nMOVEABS X0 Y0 Z-100\nCCWABS X349 Y15 I0 J2000\n");
+    assert!(short.factors.is_empty(), "5 deg fillet: {:?}", short.factors);
+}
+
+#[test]
+fn sharp_180_reversals_reach_the_profile_floor_in_both_directions() {
+    let floor = factor_for(180.0);
+    assert!((floor - 0.25).abs() < 1e-12);
+    let cases: Vec<(&str, Vec<(f64, f64)>)> = vec![
+        ("forward then back", vec![(0.0, 0.0), (20.0, 0.0), (18.0, 0.0)]),
+        ("back then forward", vec![(20.0, 0.0), (0.0, 0.0), (2.0, 0.0)]),
+        ("short leg first", vec![(0.0, 0.0), (2.0, 0.0), (-18.0, 0.0)]),
+        ("long leg first", vec![(0.0, 0.0), (20.0, 0.0), (18.0, 0.0)]),
+        ("vertical", vec![(0.0, 0.0), (0.0, 10.0), (0.0, 8.0)]),
+        ("negative X", vec![(0.0, 0.0), (-20.0, 0.0), (-18.0, 0.0)]),
+        ("1 um noise", vec![(0.0, 0.0), (20.0, 0.001), (18.0005, -0.0005)]),
+    ];
+    for (name, pts) in cases {
+        let p = analyze(&prog(&pts));
+        assert_eq!(p.corners, 1, "{}: counted {} corners", name, p.corners);
+        let f = p.factors.values().copied().fold(1.0f64, f64::min);
+        assert!((f - floor).abs() < 1e-9, "{}: factor {} not the 180 floor {}", name, f, floor);
+        // both legs of the reversal carry it
+        for s in 0..pts.len() - 1 {
+            assert!((seg(&p, s) - floor).abs() < 1e-9, "{}: segment {} not reduced", name, s);
+        }
+    }
+}
+
+#[test]
+fn reversal_after_a_long_straight_keeps_the_straight_at_full_feed() {
+    // 42.5 mm in, 1 mm legs: the ramp must not slow a segment that long
+    let p = analyze(&prog(&[(0.0, 0.0), (50.0, 0.0), (100.0, 0.0), (99.0, 0.0), (98.0, 0.0)]));
+    // Segments are never split, so the 50 mm segment ENDING at the corner runs
+    // at the corner feed in full; the ramp rule spares the one before it.
+    assert_eq!(seg(&p, 0), 1.0, "the segment two back from the corner was slowed");
+    assert!((seg(&p, 1) - 0.25).abs() < 1e-9, "the segment into the corner {}", seg(&p, 1));
+    assert!((seg(&p, 2) - 0.25).abs() < 1e-9, "reversal leg {}", seg(&p, 2));
+    // short segment leaving the reversal: the half-way ramp step (1-(1-0.25)*0.5)
+    assert!((seg(&p, 3) - 0.625).abs() < 1e-9, "ramp out of the reversal {}", seg(&p, 3));
+}
+
+#[test]
+fn dense_reversal_never_leaks_past_one_analysis_window() {
+    // 0.1 mm CAM points: the window overlap flags several vertices of the same
+    // reversal. The feed region must stay inside one window of it (no leak onto
+    // the straight on either side), which is the machine-visible part of "the
+    // same reversal is not slowed twice".
+    let pts: Vec<(f64, f64)> = (0..=40)
+        .map(|i| {
+            let x = if i <= 20 { i as f64 * 0.1 } else { (40 - i) as f64 * 0.1 };
+            (x, 0.0)
+        })
+        .collect();
+    let p = analyze(&prog(&pts));
+    let f = factor_seq(&p, 40);
+    assert!((f[19] - 0.25).abs() < 1e-9 && (f[20] - 0.25).abs() < 1e-9, "{:?}", f);
+    // 1 mm away at both ends is already back at full feed
+    assert_eq!(f[9], 1.0, "leaked 1 mm before the reversal: {:?}", f);
+    assert_eq!(f[30], 1.0, "leaked 1 mm after the reversal: {:?}", f);
+}
+
+#[test]
+fn rounded_u_turns_are_radius_sensitive_and_mirror_safe() {
+    // A smooth U-turn is curvature, not a corner: tighter radii cut deeper and
+    // a broad one keeps full feed. Nothing here may depend on orientation.
+    // A radius far below the analysis window is sampled at ~0.026 mm steps,
+    // where the 0.01 mm classification grid flattens the measured curvature: it
+    // reads 0.398 where 1.5 mm reads 0.354. Still reduced, still above the
+    // floor — pinned as a known limit, not corrected here.
+    let tiny = u_min_factor(0.5, 60, 0.0, false);
+    assert!(tiny < 1.0 && tiny >= factor_for(180.0), "r=0.5: {}", tiny);
+
+    let mut prev = 0.0f64; // factors only ever rise as the radius grows
+    for r in [1.5, 2.7, 4.0, 8.0, 10.0, 20.0, 40.0] {
+        let up = semi(r, 60);
+        let down = reflect(&up);
+        let (a, b) = (analyze(&prog(&up)), analyze(&prog(&down)));
+        let fa = a.factors.values().copied().fold(1.0f64, f64::min);
+        let fb = b.factors.values().copied().fold(1.0f64, f64::min);
+        assert!((fa - fb).abs() < 1e-9, "r={}: {:.4} vs mirrored {:.4}", r, fa, fb);
+        assert!(fa >= prev - 1e-9, "r={}: {:.3} is slower than the tighter radius ({:.3})", r, fa, prev);
+        prev = fa;
+    }
+    // the broad end keeps full feed: a 180 deg sweep is not "a 180 corner"
+    assert_eq!(u_min_factor(20.0, 60, 0.0, false), 1.0);
+    assert_eq!(u_min_factor(40.0, 60, 0.0, false), 1.0);
+    // dense points, noise and uneven spacing do not move the answer
+    for r in [1.5, 4.0] {
+        let base = u_min_factor(r, 60, 0.0, false);
+        for (noise, uneven) in [(0.0, true), (0.002, false), (0.002, true)] {
+            let f = u_min_factor(r, 60, noise, uneven);
+            assert!(
+                (f - base).abs() <= 0.05,
+                "r={} noise={} uneven={}: {:.3} vs {:.3}",
+                r, noise, uneven, f, base
+            );
+        }
+    }
+}
+
+#[test]
+fn tangent_s_curves_never_turn_an_inflection_into_a_corner() {
+    // A smooth S changes curvature sign with no corner. Neither the inflection
+    // nor the two gentle lobes may be classified as a sharp corner, mirroring
+    // and reversal may not change anything, and a real corner inside the same
+    // run must still be found.
+    for amp in [3.0, 8.0] {
+        let s: Vec<(f64, f64)> = (0..=80)
+            .map(|i| {
+                let x = i as f64 * 0.5;
+                (x, amp * (std::f64::consts::TAU * x / 40.0).sin())
+            })
+            .collect();
+        let p = analyze(&prog(&s));
+        assert_eq!(p.corners, 0, "amp={}: inflection read as a corner: {:?}", amp, p.factors);
+        assert_eq!(p.arcs, 0, "amp={}: gentle lobes claimed as curved sections", amp);
+        assert!(p.factors.is_empty(), "amp={}: {:?}", amp, p.factors);
+
+        let mut rev = s.clone();
+        rev.reverse();
+        let m = reflect(&s);
+        for other in [rev, m] {
+            let q = analyze(&prog(&other));
+            assert_eq!((q.corners, q.arcs), (0, 0), "amp={}: orientation changed the class", amp);
+            assert_eq!(max_diff(&factor_seq(&p, 80), &factor_seq(&q, 80)), 0.0);
+        }
+    }
+
+    // the same run with one real 90 deg corner in it: the corner is found, the
+    // smooth part around it stays untouched
+    let mut with_corner: Vec<(f64, f64)> = (0..=40)
+        .map(|i| {
+            let x = i as f64 * 0.5;
+            (x, 3.0 * (std::f64::consts::TAU * x / 40.0).sin())
+        })
+        .collect();
+    let (ex, ey) = *with_corner.last().unwrap();
+    with_corner.push((ex, ey + 10.0));
+    let p = analyze(&prog(&with_corner));
+    assert_eq!(p.corners, 1, "the 90 deg corner must still be found: {:?}", p.factors);
+    assert!(seg(&p, 39) < 1.0, "the corner segment is not reduced");
+    assert_eq!(seg(&p, 10), 1.0, "the smooth part was touched: {:?}", p.factors);
+}
+
+#[test]
+fn reversal_program_only_changes_feed_words() {
+    // end to end: a 180 reversal cut with corner mode on differs from off in
+    // the F words of existing lines and nothing else
+    let text = "VEL 16667\nMOVEABS X0 Y0 Z-1000\nMOVEABS X20000 Y0 Z-1000\nMOVEABS X18000 Y0 Z-1000\n";
+    let (off, _, t_off) = run(text, false, false);
+    let (on, _, t_on) = run(text, false, true);
+    assert_only_feeds_differ(&off, &on);
+    assert_eq!(g1_moves(&off).len(), g1_moves(&on).len());
+    assert!(t_on > t_off, "the slowed reversal must cost time: {} vs {}", t_on, t_off);
+    let feeds = f_values(&on);
+    assert!(feeds.iter().any(|f| (*f - 1000.0 * 0.25).abs() < 1.0), "{:?}", feeds);
 }
