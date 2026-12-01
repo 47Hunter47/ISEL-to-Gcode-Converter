@@ -332,3 +332,115 @@ fn arcs_reject_unknown_starts_and_place_known_ones() {
     let (_, _, t) = run("VEL 16667\n@G53 G0 Z-60.000\nCWABS X10000 Y0 I5000 J0 Z-60000\n", false);
     assert_eq!(t, -1.0);
 }
+
+// ── buffered G1 output (arcs mode): axis-aware re-establishment ───────────
+// The buffered emitter prints only CHANGED axes. That shortcut is a claim
+// that the machine is where the stale coordinate says it is; after G53 or an
+// offset switch it is not, so an axis re-established there must be printed
+// even at its old number, and only segments whose every moving axis has a
+// known start may enter the time estimate.
+
+#[test]
+fn buffered_run_reprints_a_re_commanded_equal_value_axis() {
+    let (ngc, _, t) = run(
+        "FASTABS X10000 Y10000 Z0\n@G53 G0 X145000\nMOVEABS X10000\nMOVEABS X20000\n",
+        true,
+    );
+    // The machine moved to X145; X10000 is a re-establishment, not a no-op:
+    // the G1 line must be there or the next move starts from 145.
+    assert_eq!(ngc.matches("G1 X10.000\r\n").count(), 1, "{}", ngc);
+    assert_eq!(ngc.matches("G1 X20.000\r\n").count(), 1, "{}", ngc);
+    assert!(ngc.contains("G53 G0 X145000\r\n"), "{}", ngc);
+    // FASTABS measured (start known); the forced X10 move starts from the
+    // unknown machine point (untimed); only X10->X20 is real distance.
+    let want = ((10.0f64).powi(2) + 10.0f64.powi(2)).sqrt() / RAPID_FEED + 10.0 / 1000.0;
+    assert!((t - want).abs() < 1e-12, "{} != {}", t, want);
+}
+
+#[test]
+fn buffered_run_reopens_axes_one_line_at_a_time_after_offset_switch() {
+    // the same program on every offset the pass-through layer knows
+    for wcs in ["@G54", "@G55", "@G59.9"] {
+        let (ngc, _, t) = run(
+            &format!(
+                "FASTABS X10000 Y10000 Z0\n{}\nMOVEABS X10000\nMOVEABS Y20000\nMOVEABS X20000 Y20000\n",
+                wcs
+            ),
+            true,
+        );
+        let a = ngc.find("G1 X10.000\r\n");
+        let b = ngc.find("G1 Y20.000\r\n");
+        let c = ngc.find("G1 X20.000\r\n");
+        assert!(a.is_some() && b.map_or(false, |b| a.unwrap() < b), "{}: X then Y", ngc);
+        assert!(c.map_or(false, |c| b.unwrap() < c), "{}: then XY", ngc);
+        // X10 and Y20 each start from an unknown axis; only the last XY move
+        // (X10->X20, both known) is timed. Y's stale value (10 -> 20 = 10 mm)
+        // must NOT show up as distance.
+        let want = ((10.0f64).powi(2) + 10.0f64.powi(2)).sqrt() / RAPID_FEED + 10.0 / 1000.0;
+        assert!((t - want).abs() < 1e-12, "{} {} != {}", wcs, t, want);
+    }
+    // restating the ACTIVE offset costs nothing: nothing moved, and the axes
+    // the previous move already commanded stay known across the line.
+    let (ngc, _, t) = run(
+        "FASTABS X10000 Y10000 Z0\n@G54\nMOVEABS X10000 Y10000\n@G54\nMOVEABS X20000 Y20000\n",
+        true,
+    );
+    assert_eq!(ngc.matches("G1 X10.000 Y10.000\r\n").count(), 1, "{}", ngc);
+    assert_eq!(ngc.matches("G1 X20.000 Y20.000\r\n").count(), 1, "{}", ngc);
+    let want = ((10.0f64).powi(2) + 10.0f64.powi(2)).sqrt() / RAPID_FEED
+        + ((10.0f64).powi(2) + 10.0f64.powi(2)).sqrt() / 1000.0;
+    assert!((t - want).abs() < 1e-12, "{} != {}", t, want);
+}
+
+#[test]
+fn partial_g53_keeps_the_axes_it_did_not_move_measurable() {
+    let (ngc, _, t) = run(
+        "FASTABS X10000 Y10000 Z0\n@G53 G0 X145000\nMOVEABS X10000\nMOVEABS Y5000\nMOVEABS Z-5000\n",
+        true,
+    );
+    assert_eq!(ngc.matches("G1 X10.000\r\n").count(), 1, "{}", ngc);
+    assert_eq!(ngc.matches("G1 Y5.000\r\n").count(), 1, "{}", ngc);
+    assert_eq!(ngc.matches("G1 Z-5.000\r\n").count(), 1, "{}", ngc);
+    // only X went machine-coordinate: the Y move (10->5) and the Z move
+    // (0->-5) start from still-valid work values and time normally; the
+    // forced X reprint is not timed.
+    let want = ((10.0f64).powi(2) + 10.0f64.powi(2)).sqrt() / RAPID_FEED + 5.0 / 1000.0 + 5.0 / 1000.0;
+    assert!((t - want).abs() < 1e-12, "{} != {}", t, want);
+}
+
+#[test]
+fn plain_buffered_runs_keep_output_and_time() {
+    let (ngc, _, t) = run("FASTABS X0 Y0 Z0\nMOVEABS X10000 Y0 Z0\nMOVEABS X20000 Y0 Z0\n", true);
+    assert_eq!(ngc.matches("G1 X10.000\r\n").count(), 1, "{}", ngc);
+    assert_eq!(ngc.matches("G1 X20.000\r\n").count(), 1, "{}", ngc);
+    assert_eq!(t, 0.01 + 0.01);
+}
+
+#[test]
+fn buffered_circle_fits_only_when_the_start_is_fully_known() {
+    let mut text = String::from("FASTABS X10000 Y0 Z0\n");
+    let mut unknown = String::from("FASTABS X10000 Y0 Z0\n@G54\n");
+    for i in 1..=12 {
+        let a = std::f64::consts::FRAC_PI_6 * i as f64;
+        let p = format!(
+            "MOVEABS X{:.0} Y{:.0}\n",
+            (a.cos() * 10.0 * 1000.0).round(),
+            (a.sin() * 10.0 * 1000.0).round()
+        );
+        text.push_str(&p);
+        unknown.push_str(&p);
+    }
+    // a full loop fits and comes out as two semicircular G3 arcs
+    let (fit, _, _) = run(&text, true);
+    assert_eq!(fit.matches(" G2 ").count() + fit.matches(" G3 ").count(), 2, "{}", fit);
+
+    // After the switch the start axes are stale numbers: the fit must not run
+    // (it would read the stale start as one of its circle points), and every
+    // point comes out as G1 - the first one re-printed at equal numbers.
+    let (poly, _, _) = run(&unknown, true);
+    assert_eq!(poly.matches(" G2 ").count() + poly.matches(" G3 ").count(), 0, "{}", poly);
+    assert_eq!(poly.matches("G1 X").count(), 12, "{}", poly);
+    assert_eq!(poly.matches("G1 X8.660 Y5.000\r\n").count(), 1, "{}", poly);
+    // no Z word leaks out of the X/Y-only run against an unknown Z
+    assert!(!poly.split("G54\r\n").last().unwrap().contains("Z"), "{}", poly);
+}

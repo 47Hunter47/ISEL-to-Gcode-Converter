@@ -224,7 +224,10 @@ pub struct Conv {
     current_feed: Option<f64>,
     pending_spindle: Option<String>,
     last_pos: Pos,
-    buffer: Vec<Pos>,
+    /// Buffered MOVEABS run: each point carries the axes its source line
+    /// commanded, so the emitter can tell "value changed" from "value was
+    /// re-established after a coordinate-state gap".
+    buffer: Vec<(Pos, [bool; 3])>,
     buffer_start: Option<Pos>,
     arc_fit_converted: u32,
     arc_fit_skipped: u32,
@@ -242,10 +245,12 @@ pub struct Conv {
     unknown_x: bool,
     unknown_y: bool,
     unknown_z: bool,
-    /// The buffered MOVEABS run (arc mode) started from a position whose work
-    /// value is unknown: its first segment has no measurable length and a
-    /// full-circle fit must not read the stale start as one of its points.
-    buffer_unknown_start: bool,
+    /// The axes whose start was unknowable when the buffered MOVEABS run
+    /// (arc mode) opened, snapshotted before its opening line re-established
+    /// the axes it commanded: a segment that moves an axis whose start it is
+    /// covers an unknowable distance, and a full-circle fit must not read a
+    /// stale start as one of its points.
+    buffer_unknown_axes: [bool; 3],
     /// The last G54-G59.9 seen in the stream; restating it changes nothing.
     active_wcs: Option<f64>,
 }
@@ -268,7 +273,7 @@ impl Conv {
             unknown_x: false,
             unknown_y: false,
             unknown_z: false,
-            buffer_unknown_start: false,
+            buffer_unknown_axes: [false, false, false],
             active_wcs: None,
         }
     }
@@ -461,37 +466,42 @@ impl Conv {
     }
 
     /// python emit_g1_buffer(): one G1 per point, only CHANGED axes printed.
-    /// `start_known` = false when the run began from a position the converter
-    /// cannot place (after G53 / an offset change): the first segment's length
-    /// is then unknown and stays out of the time estimate; the emitted
-    /// coordinates are absolute targets and stay correct.
-    fn emit_g1_buffer(&mut self, buffer: &[Pos], start: Pos, start_known: bool) -> Vec<String> {
+    /// `start_unknown` = the axes whose work value was unknowable when the run
+    /// opened (G53 / offset change). An axis re-established by a buffered
+    /// point is printed even when its number equals the stale value — after a
+    /// machine-coordinate move an equal value says nothing about where the
+    /// machine is — and a segment that moves an axis whose start is unknown
+    /// covers an unknowable distance: only fully measurable segments enter the
+    /// time estimate.
+    fn emit_g1_buffer(&mut self, buffer: &[(Pos, [bool; 3])], start: Pos, start_unknown: [bool; 3]) -> Vec<String> {
         let mut lines = vec![];
-        let mut prev = start;
-        // every buffered point is an absolute command, so once one has been
-        // reached the position is placed again even if it repeated the start
-        let mut placed = start_known;
+        let mut known = [!start_unknown[0], !start_unknown[1], !start_unknown[2]];
         let feed = self.feed();
-        for pt in buffer {
+        let mut prev = [start.x, start.y, start.z];
+        for (pt, cm) in buffer {
             let mut cmd = String::from("G1");
-            if (pt.x - prev.x).abs() > 1e-6 {
-                cmd.push_str(&format!(" X{:.3}", pt.x));
-            }
-            if (pt.y - prev.y).abs() > 1e-6 {
-                cmd.push_str(&format!(" Y{:.3}", pt.y));
-            }
-            if (pt.z - prev.z).abs() > 1e-6 {
-                cmd.push_str(&format!(" Z{:.3}", pt.z));
-            }
-            let d = ((pt.x - prev.x).powi(2) + (pt.y - prev.y).powi(2) + (pt.z - prev.z).powi(2)).sqrt();
-            if cmd != "G1" {
-                lines.push(self.nline() + &cmd);
-                if feed != 0.0 && d > 0.0 && placed {
-                    self.total_time_min += d / feed;
+            let (mut commanded, mut measurable, mut d2) = (false, true, 0.0f64);
+            for (k, (target, word)) in [(pt.x, 'X'), (pt.y, 'Y'), (pt.z, 'Z')].iter().enumerate() {
+                let delta = target - prev[k];
+                if delta.abs() > 1e-6 || (cm[k] && !known[k]) {
+                    cmd.push_str(&format!(" {}{:.3}", word, *target));
+                }
+                if cm[k] {
+                    commanded = true;
+                    d2 += delta * delta;
+                    if !known[k] {
+                        measurable = false;
+                    }
+                    known[k] = true;
                 }
             }
-            placed = true;
-            prev = *pt;
+            if cmd != "G1" {
+                lines.push(self.nline() + &cmd);
+                if feed != 0.0 && commanded && measurable {
+                    self.total_time_min += d2.sqrt() / feed;
+                }
+            }
+            prev = [pt.x, pt.y, pt.z];
         }
         lines
     }
@@ -503,15 +513,16 @@ impl Conv {
         if self.buffer.is_empty() {
             return vec![];
         }
-        let start_known = !std::mem::take(&mut self.buffer_unknown_start);
-        // A run that started from an unknown point has no trustworthy circle
-        // to fit: the stale start would be pulled into the point set.
-        if self.use_arc && start_known && self.buffer.len() >= ARC_FIT_MIN_POINTS {
-            let pts: Vec<(f64, f64, f64)> = self.buffer.iter().map(|p| (p.x, p.y, p.z)).collect();
+        let start_unknown = std::mem::take(&mut self.buffer_unknown_axes);
+        // A run that opened with any axis unknown has no trustworthy circle to
+        // fit: the stale start would be pulled into the point set.
+        if self.use_arc && !start_unknown.iter().any(|u| *u) && self.buffer.len() >= ARC_FIT_MIN_POINTS {
+            let pts: Vec<(f64, f64, f64)> = self.buffer.iter().map(|(p, _)| (p.x, p.y, p.z)).collect();
             let start = self.buffer_start.unwrap_or_default();
             if let Some((cx, cy, radius, cw)) = try_arc_fit(&pts, (start.x, start.y, start.z)) {
-                let lines = self.fitted_arc_to_g2g3(start, *self.buffer.last().unwrap(), cx, cy, radius, cw);
-                self.last_pos = *self.buffer.last().unwrap();
+                let last = self.buffer.last().unwrap().0;
+                let lines = self.fitted_arc_to_g2g3(start, last, cx, cy, radius, cw);
+                self.last_pos = last;
                 self.arc_fit_converted += 1;
                 log(&format!(
                     "  Arc fit: full circle \u{f8}{:.2}mm \u{2192} {} R{:.3} (two semicircles)",
@@ -525,9 +536,9 @@ impl Conv {
         }
         let start = self.buffer_start.unwrap_or_default();
         let buffer = std::mem::take(&mut self.buffer);
-        let lines = self.emit_g1_buffer(&buffer, start, start_known);
+        let lines = self.emit_g1_buffer(&buffer, start, start_unknown);
         if let Some(last) = buffer.last() {
-            self.last_pos = *last;
+            self.last_pos = last.0;
         }
         if self.use_arc && buffer.len() >= ARC_FIT_MIN_POINTS {
             self.arc_fit_skipped += 1;
@@ -796,6 +807,10 @@ pub fn convert_file_with_ratio(
             let measurable = !(cc.contains_key(&'X') && c.unknown_x)
                 && !(cc.contains_key(&'Y') && c.unknown_y)
                 && !(cc.contains_key(&'Z') && c.unknown_z);
+            // snapshot BEFORE the commanded axes are cleared: the buffered
+            // run's start is this line's predecessor, where these axes were
+            // still unknown.
+            let unknown_at_open = [c.unknown_x, c.unknown_y, c.unknown_z];
             if cc.contains_key(&'X') {
                 c.unknown_x = false;
             }
@@ -819,9 +834,16 @@ pub fn convert_file_with_ratio(
             if c.use_arc && has_xy {
                 if c.buffer.is_empty() {
                     c.buffer_start = Some(c.last_pos);
-                    c.buffer_unknown_start = !measurable;
+                    c.buffer_unknown_axes = unknown_at_open;
                 }
-                c.buffer.push(target);
+                c.buffer.push((
+                    target,
+                    [
+                        cc.contains_key(&'X'),
+                        cc.contains_key(&'Y'),
+                        cc.contains_key(&'Z'),
+                    ],
+                ));
                 c.last_pos = target;
             } else {
                 // python: a non-XY MOVEABS in arc mode ends the buffered run first
