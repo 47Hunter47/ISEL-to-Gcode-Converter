@@ -246,9 +246,14 @@ pub fn rewrite_to_isel_with_ratio(text: &str, vel_ratio: f64) -> Result<String, 
     // mid-program home run, which the converter cannot place; at the program's
     // end it is dropped.
     let mut pending_home: Option<(usize, String)> = None;
-    // A G53 machine-coordinate move leaves the work position unknown until the
-    // next translated move: an arc cannot resolve its start point from it.
-    let mut pos_unknown = false;
+    // Per-axis work-coordinate validity. A G53 block leaves the work value of
+    // every axis it moved unknowable, and so does activating a different
+    // G54-G59.9 offset (no axis carries work meaning under another system
+    // without the machine's offset table, which this converter never sees).
+    // Only an absolute command of the axis itself restores it; an arc may
+    // read only established coordinates.
+    let (mut x_ok, mut y_ok, mut z_ok) = (true, true, true);
+    let mut active_wcs: Option<f64> = None;
     // A T word on a block of its own (Fanuc's preselect) waits for the M6 that
     // spends it; a selection that never reaches an M6 is an error at the end.
     let mut pending_tool: Option<(f64, usize)> = None;
@@ -493,6 +498,14 @@ pub fn rewrite_to_isel_with_ratio(text: &str, vel_ratio: f64) -> Result<String, 
         // block's motion, so the offset/reference is in force when it runs.
         if let Some(g) = g5x {
             pass(&mut out, &format!("G{}", g_label(g)));
+            // Activating another offset relocates the current physical point
+            // in work coordinates: nothing the converter tracked survives.
+            // Restating the active offset changes nothing and must not.
+            if active_wcs.replace(g) != Some(g) {
+                x_ok = false;
+                y_ok = false;
+                z_ok = false;
+            }
         }
         if g43 {
             let h = gh.ok_or_else(|| err("G43 without an H word: the tool-length offset cannot be guessed".to_string()))?;
@@ -529,7 +542,18 @@ pub fn rewrite_to_isel_with_ratio(text: &str, vel_ratio: f64) -> Result<String, 
                     mm_word(&mut l, 'Z', v);
                 }
                 pass(&mut out, &l);
-                pos_unknown = true;
+                // The machine moved those axes outside the work system; the
+                // values the converter tracked are no longer their work
+                // coordinates. Axes this block did not name are untouched.
+                if gx.is_some() {
+                    x_ok = false;
+                }
+                if gy.is_some() {
+                    y_ok = false;
+                }
+                if gz.is_some() {
+                    z_ok = false;
+                }
             }
         } else {
             match modal {
@@ -538,52 +562,74 @@ pub fn rewrite_to_isel_with_ratio(text: &str, vel_ratio: f64) -> Result<String, 
                     if let Some(v) = gx {
                         axis_word(&mut l, 'X', v);
                         x = v;
+                        x_ok = true;
                     }
                     if let Some(v) = gy {
                         axis_word(&mut l, 'Y', v);
                         y = v;
+                        y_ok = true;
                     }
                     if let Some(v) = gz {
                         axis_word(&mut l, 'Z', v);
                         z = v;
+                        z_ok = true;
                     }
                     out.push(l);
-                    pos_unknown = false;
                 }
                 Modal::Cut if moved => {
                     let mut l = String::from("MOVEABS");
                     if let Some(v) = gx {
                         axis_word(&mut l, 'X', v);
                         x = v;
+                        x_ok = true;
                     }
                     if let Some(v) = gy {
                         axis_word(&mut l, 'Y', v);
                         y = v;
+                        y_ok = true;
                     }
                     if let Some(v) = gz {
                         axis_word(&mut l, 'Z', v);
                         z = v;
+                        z_ok = true;
                     }
                     out.push(l);
                     cut_seen = true;
-                    pos_unknown = false;
                 }
                 Modal::Cw | Modal::Ccw if moved || arc_words => {
                     let cw = matches!(modal, Modal::Cw);
+                    // The arc's start point feeds its I/J centre and (in R
+                    // mode) the endpoint solve: an axis the G53 move or the
+                    // offset switch invalidated is not re-established by the
+                    // block's own words, which name the ENDPOINT.
+                    if !x_ok || !y_ok {
+                        let lost = if !x_ok && !y_ok {
+                            "X and Y"
+                        } else if !x_ok {
+                            "X"
+                        } else {
+                            "Y"
+                        };
+                        return Err(err(format!(
+                            "arc start position unknown: {} was not re-established after the machine-coordinate move or work-offset change",
+                            lost
+                        )));
+                    }
                     // The ISEL arc is planar in XY: a Z that changes along the
                     // helix has no NCP equivalent, so it is refused, not guessed.
                     if let Some(v) = gz {
+                        if !z_ok {
+                            return Err(err(
+                                "arc start position unknown: Z was not re-established, so the arc's Z cannot be checked against the start height"
+                                    .to_string(),
+                            ));
+                        }
                         if (v - z).abs() > 1e-9 {
                             return Err(err(format!(
                                 "helical arc: endpoint Z{} differs from the arc's start Z{}; the converter interpolates XY only",
                                 v, z
                             )));
                         }
-                    }
-                    if pos_unknown {
-                        return Err(err(
-                            "arc after a G53 machine-coordinate move: its start point is unknown".to_string(),
-                        ));
                     }
                     let (ex, ey) = (gx.unwrap_or(x), gy.unwrap_or(y));
                     let center = if let Some(r) = gr {

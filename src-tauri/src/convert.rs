@@ -234,9 +234,20 @@ pub struct Conv {
     /// Feed value last written to the file (as printed), so a reduced feed is
     /// restored with one F line and never re-issued unchanged.
     active_f: Option<String>,
-    /// A G53 machine-coordinate move left the work position unknown: the next
-    /// move's start point (and so its length) is not known.
-    unknown_pos: bool,
+    /// Per-axis work-position validity: a G53 machine-coordinate move leaves
+    /// the work value of every axis it moved unknowable, and so does
+    /// activating a different G54-G59.9 offset (the offset table is outside
+    /// the converter). A move may be timed only when the start of every axis
+    /// its words name is known; an arc needs XY plus the named Z.
+    unknown_x: bool,
+    unknown_y: bool,
+    unknown_z: bool,
+    /// The buffered MOVEABS run (arc mode) started from a position whose work
+    /// value is unknown: its first segment has no measurable length and a
+    /// full-circle fit must not read the stale start as one of its points.
+    buffer_unknown_start: bool,
+    /// The last G54-G59.9 seen in the stream; restating it changes nothing.
+    active_wcs: Option<f64>,
 }
 
 impl Conv {
@@ -254,7 +265,11 @@ impl Conv {
             arc_fit_skipped: 0,
             corner_factors: None,
             active_f: None,
-            unknown_pos: false,
+            unknown_x: false,
+            unknown_y: false,
+            unknown_z: false,
+            buffer_unknown_start: false,
+            active_wcs: None,
         }
     }
 
@@ -366,6 +381,10 @@ impl Conv {
     /// reduction is off): the whole polyline runs at that feed, and the F word is
     /// printed on its first line only — an arc must not change feed step by step,
     /// and its lines carry no F of their own in the original output.
+    /// `z_known` = false after a Z-only machine move under G53: the work value
+    /// of the arc's height is unknowable, so the polyline carries no Z words
+    /// and the machine holds its own current height, exactly as the source
+    /// program's modal Z did.
     fn linearize_arc(
         &mut self,
         start: Pos,
@@ -373,6 +392,7 @@ impl Conv {
         center: Pos,
         cw: bool,
         factor: f64,
+        z_known: bool,
     ) -> Vec<String> {
         let (cx, cy) = (center.x, center.y);
         let z = start.z;
@@ -408,7 +428,11 @@ impl Conv {
             let a = a0 + da * i as f64;
             let tx = cx + r * a.cos();
             let ty = cy + r * a.sin();
-            let mut code = format!("G1 X{:.3} Y{:.3} Z{:.3}", tx, ty, z);
+            let mut code = if z_known {
+                format!("G1 X{:.3} Y{:.3} Z{:.3}", tx, ty, z)
+            } else {
+                format!("G1 X{:.3} Y{:.3}", tx, ty)
+            };
             if i == 1 {
                 code.push_str(&f_word);
             }
@@ -420,7 +444,11 @@ impl Conv {
             py = ty;
         }
         if (end.x - px).abs() > 0.001 || (end.y - py).abs() > 0.001 {
-            let mut code = format!("G1 X{:.3} Y{:.3} Z{:.3}", end.x, end.y, end.z);
+            let mut code = if z_known {
+                format!("G1 X{:.3} Y{:.3} Z{:.3}", end.x, end.y, end.z)
+            } else {
+                format!("G1 X{:.3} Y{:.3}", end.x, end.y)
+            };
             if steps == 0 {
                 code.push_str(&f_word);
             }
@@ -433,9 +461,16 @@ impl Conv {
     }
 
     /// python emit_g1_buffer(): one G1 per point, only CHANGED axes printed.
-    fn emit_g1_buffer(&mut self, buffer: &[Pos], start: Pos) -> Vec<String> {
+    /// `start_known` = false when the run began from a position the converter
+    /// cannot place (after G53 / an offset change): the first segment's length
+    /// is then unknown and stays out of the time estimate; the emitted
+    /// coordinates are absolute targets and stay correct.
+    fn emit_g1_buffer(&mut self, buffer: &[Pos], start: Pos, start_known: bool) -> Vec<String> {
         let mut lines = vec![];
         let mut prev = start;
+        // every buffered point is an absolute command, so once one has been
+        // reached the position is placed again even if it repeated the start
+        let mut placed = start_known;
         let feed = self.feed();
         for pt in buffer {
             let mut cmd = String::from("G1");
@@ -448,15 +483,14 @@ impl Conv {
             if (pt.z - prev.z).abs() > 1e-6 {
                 cmd.push_str(&format!(" Z{:.3}", pt.z));
             }
-            if cmd == "G1" {
-                prev = *pt;
-                continue;
-            }
-            lines.push(self.nline() + &cmd);
             let d = ((pt.x - prev.x).powi(2) + (pt.y - prev.y).powi(2) + (pt.z - prev.z).powi(2)).sqrt();
-            if feed != 0.0 && d > 0.0 {
-                self.total_time_min += d / feed;
+            if cmd != "G1" {
+                lines.push(self.nline() + &cmd);
+                if feed != 0.0 && d > 0.0 && placed {
+                    self.total_time_min += d / feed;
+                }
             }
+            placed = true;
             prev = *pt;
         }
         lines
@@ -469,7 +503,10 @@ impl Conv {
         if self.buffer.is_empty() {
             return vec![];
         }
-        if self.use_arc && self.buffer.len() >= ARC_FIT_MIN_POINTS {
+        let start_known = !std::mem::take(&mut self.buffer_unknown_start);
+        // A run that started from an unknown point has no trustworthy circle
+        // to fit: the stale start would be pulled into the point set.
+        if self.use_arc && start_known && self.buffer.len() >= ARC_FIT_MIN_POINTS {
             let pts: Vec<(f64, f64, f64)> = self.buffer.iter().map(|p| (p.x, p.y, p.z)).collect();
             let start = self.buffer_start.unwrap_or_default();
             if let Some((cx, cy, radius, cw)) = try_arc_fit(&pts, (start.x, start.y, start.z)) {
@@ -488,7 +525,7 @@ impl Conv {
         }
         let start = self.buffer_start.unwrap_or_default();
         let buffer = std::mem::take(&mut self.buffer);
-        let lines = self.emit_g1_buffer(&buffer, start);
+        let lines = self.emit_g1_buffer(&buffer, start, start_known);
         if let Some(last) = buffer.last() {
             self.last_pos = *last;
         }
@@ -664,11 +701,36 @@ pub fn convert_file_with_ratio(
                 batch.extend(c.flush_spindle());
             }
             if let Some(rest) = code.strip_prefix("G53") {
-                c.unknown_pos = true;
+                // Only the axes this block moved leave the work system; the
+                // rest of the position keeps its meaning.
+                let cc = parse_coord(&format!("G53{}", rest), &['X', 'Y', 'Z']);
+                if cc.contains_key(&'X') {
+                    c.unknown_x = true;
+                }
+                if cc.contains_key(&'Y') {
+                    c.unknown_y = true;
+                }
+                if cc.contains_key(&'Z') {
+                    c.unknown_z = true;
+                }
                 log(&format!(
                     "Warning: machine-coordinate move [G53{}]: its travel is not in the time estimate, and neither is the move that starts from it",
                     rest
                 ));
+            } else if let Some(g) = code
+                .strip_prefix("G5")
+                .and_then(|r| r.parse::<f64>().ok())
+                .map(|v| 50.0 + v)
+                .filter(|g| (54.0..=59.9).contains(g))
+            {
+                // A different active offset relocates the physical point in
+                // work coordinates; without the offset table no axis is known.
+                // Restating the active offset changes nothing.
+                if c.active_wcs.replace(g) != Some(g) {
+                    c.unknown_x = true;
+                    c.unknown_y = true;
+                    c.unknown_z = true;
+                }
             }
             batch.push(c.nline() + code);
         } else if line.starts_with("FASTABS") {
@@ -702,10 +764,23 @@ pub fn convert_file_with_ratio(
             let d = ((lx - c.last_pos.x).powi(2) + (ly - c.last_pos.y).powi(2)
                 + (lz - c.last_pos.z).powi(2))
             .sqrt();
-            // After a G53 the previous position is a machine point, so this
-            // move's length is not known and is left out of the estimate.
-            let known = !std::mem::take(&mut c.unknown_pos);
-            if d > 0.0 && known {
+            // An axis this line commands but whose start is a machine point
+            // has no measurable travel, so the whole move stays out of the
+            // estimate; axes it does not command are unchanged and cost
+            // nothing either way. The commanded values become known again.
+            let measurable = !(cc.contains_key(&'X') && c.unknown_x)
+                && !(cc.contains_key(&'Y') && c.unknown_y)
+                && !(cc.contains_key(&'Z') && c.unknown_z);
+            if cc.contains_key(&'X') {
+                c.unknown_x = false;
+            }
+            if cc.contains_key(&'Y') {
+                c.unknown_y = false;
+            }
+            if cc.contains_key(&'Z') {
+                c.unknown_z = false;
+            }
+            if d > 0.0 && measurable {
                 c.total_time_min += d / RAPID_FEED;
             }
             c.last_pos = Pos { x: lx, y: ly, z: lz };
@@ -716,6 +791,20 @@ pub fn convert_file_with_ratio(
             batch.extend(c.flush_spindle());
             let cc = parse_coord(line, &['X', 'Y', 'Z']);
             batch.extend(c.ensure_default_feed(log));
+            // Same rule as the rapid branch: a commanded axis with an unknown
+            // start has no measurable travel; everything else is unchanged.
+            let measurable = !(cc.contains_key(&'X') && c.unknown_x)
+                && !(cc.contains_key(&'Y') && c.unknown_y)
+                && !(cc.contains_key(&'Z') && c.unknown_z);
+            if cc.contains_key(&'X') {
+                c.unknown_x = false;
+            }
+            if cc.contains_key(&'Y') {
+                c.unknown_y = false;
+            }
+            if cc.contains_key(&'Z') {
+                c.unknown_z = false;
+            }
             let mut target = c.last_pos;
             if let Some(v) = cc.get(&'X') {
                 target.x = *v;
@@ -730,6 +819,7 @@ pub fn convert_file_with_ratio(
             if c.use_arc && has_xy {
                 if c.buffer.is_empty() {
                     c.buffer_start = Some(c.last_pos);
+                    c.buffer_unknown_start = !measurable;
                 }
                 c.buffer.push(target);
                 c.last_pos = target;
@@ -791,7 +881,7 @@ pub fn convert_file_with_ratio(
                     }
                 }
                 batch.push(c.nline() + &cmd);
-                if feed != 0.0 {
+                if feed != 0.0 && measurable {
                     c.total_time_min += d / eff;
                 }
                 c.last_pos = target;
@@ -816,6 +906,23 @@ pub fn convert_file_with_ratio(
             batch.extend(c.ensure_default_feed(log));
             let cc = parse_coord(line, &['X', 'Y', 'Z']);
             let ij = parse_coord(line, &['I', 'J']);
+            // The arc's geometry (radius from start to centre, R solve) reads
+            // the start point: a machine-coordinate move or offset change that
+            // left XY unknowable must not be papered over with the stale
+            // position. The Fanuc adapter rejects this upstream; only
+            // hand-written @ streams can reach here.
+            if c.unknown_x || c.unknown_y {
+                return Err(format!(
+                    "Arc on input line {} cannot be placed: the work start position is unknown after a machine-coordinate move or work-offset change [{}]",
+                    processed, line
+                ));
+            }
+            if cc.contains_key(&'Z') && c.unknown_z {
+                return Err(format!(
+                    "Arc on input line {} cannot be placed: its Z cannot be checked against the unknown start height [{}]",
+                    processed, line
+                ));
+            }
             let mut end = c.last_pos;
             if let Some(v) = cc.get(&'X') {
                 end.x = *v;
@@ -861,9 +968,17 @@ pub fn convert_file_with_ratio(
                         .as_ref()
                         .map(|m| m.get(&processed).copied().unwrap_or(1.0))
                         .unwrap_or(1.0);
-                    batch.extend(c.linearize_arc(c.last_pos, end, center, cw, f));
+                    batch.extend(c.linearize_arc(c.last_pos, end, center, cw, f, !c.unknown_z));
                 }
                 c.last_pos = end;
+                // The endpoint is a work-coordinate command: XY is placed
+                // again; Z only when the block carried a Z word (it must have
+                // been known, or the arc was rejected above).
+                c.unknown_x = false;
+                c.unknown_y = false;
+                if cc.contains_key(&'Z') {
+                    c.unknown_z = false;
+                }
             }
         }
 

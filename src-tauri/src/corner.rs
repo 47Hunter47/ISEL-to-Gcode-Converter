@@ -23,12 +23,15 @@
 //! the same circle clockwise instead of counter-clockwise, changes no factor.
 //!
 //! A file whose cutting steps mostly travel in Z as steeply as they travel in
-//! plane is a simultaneous-XYZ surface scan, not a contour program. Such files
-//! are measured in full 3D: turn, arc length and radius all include Z, a steep
-//! short step is a cut rather than a plunge, and a curved section's total comes
-//! from its raw step turns (a 3D bend has no single signed heading to unwrap).
-//! The mode is detected from the whole file's move statistics, so contour
-//! programs keep the XY-only geometry, the plunge rule and the goldens exactly.
+//! plane is a simultaneous-XYZ surface scan, not a contour program. Such a
+//! run is measured in full 3D: turn, arc length and radius all include Z, a
+//! steep short step is a cut rather than a plunge, and a curved section's
+//! total comes from its raw step turns (a 3D bend has no single signed heading
+//! to unwrap). The mode is detected per machining run — the MOVEABS stream
+//! between rapids, arcs, spindle and pass-through commands — from that run's
+//! own move statistics, so a program that scans one surface and mills another
+//! gets 3D mode only where the scan is, and contour runs keep the XY-only
+//! geometry, the plunge rule and the goldens exactly.
 //!
 //! A sharp corner and a polyline arc both turn the direction; at a 1 mm chord a
 //! small arc turns as much as a corner does. What separates them is where the
@@ -549,107 +552,120 @@ pub fn analyze(text: &str) -> CornerPlan {
 pub fn analyze_with(text: &str, params: &CornerParams) -> CornerPlan {
     let p = params.cleaned();
     let floor = p.floor();
-    let d3 = is_scan(text, &p);
+    let runs = scan_runs(text, &p);
     let mut plan = CornerPlan {
         factors: HashMap::new(),
         corners: 0,
         arcs: 0,
-        scan3d: d3,
+        scan3d: runs.values().any(|v| *v),
     };
     let mut group = Group::default();
     // XY mode: Z never participates in the geometry, it can only end a run.
-    // Scan mode (see `is_scan`, or the module doc) measures the full 3D path.
-    let mut last = (0.0f64, 0.0f64, 0.0f64);
+    // Scan mode (see `scan_runs`, or the module doc) measures the full 3D
+    // path — per run, never for the whole file at once. `run_key` marks the
+    // run the group belongs to and `d3` is that run's flag.
+    let mut pos = WorkPos::new();
+    let mut run_key: u64 = 0;
+    let mut d3 = false;
+    let mut active_wcs: Option<f64> = None;
     let mut processed: u64 = 0;
+    // Close the group and the run it was accumulating: any command boundary
+    // ends both, so the next MOVEABS starts a fresh run and re-reads the mode.
+    macro_rules! end_run {
+        () => {
+            group.flush(&mut plan, &p, d3);
+            run_key = 0;
+            d3 = false;
+        };
+    }
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with(';') {
             continue;
         }
         processed += 1;
-        if line.starts_with("FASTABS") {
-            group.flush(&mut plan, &p, d3);
-            let cc = parse_coord(line, &['X', 'Y', 'Z']);
-            if let Some(v) = cc.get(&'X') {
-                last.0 = *v;
+        if line.starts_with("MOVEABS") {
+            if run_key == 0 {
+                run_key = processed;
+                d3 = *runs.get(&processed).unwrap_or(&false);
             }
-            if let Some(v) = cc.get(&'Y') {
-                last.1 = *v;
-            }
-            if let Some(v) = cc.get(&'Z') {
-                last.2 = *v;
-            }
-        } else if line.starts_with("MOVEABS") {
             let cc = parse_coord(line, &['X', 'Y', 'Z']);
             let target = (
-                cc.get(&'X').copied().unwrap_or(last.0),
-                cc.get(&'Y').copied().unwrap_or(last.1),
-                cc.get(&'Z').copied().unwrap_or(last.2),
+                cc.get(&'X').copied().unwrap_or(pos.xyz.0),
+                cc.get(&'Y').copied().unwrap_or(pos.xyz.1),
+                cc.get(&'Z').copied().unwrap_or(pos.xyz.2),
             );
-            let xy_step = (target.0 - last.0).hypot(target.1 - last.1);
-            // A move shorter than the analysis window that commits real depth is
-            // a plunge or a step-over, not a cut: at Mert's pass end the 0.1 mm jog
-            // carries a 0.1 mm Z step, and a cutting ramp commits far less depth
-            // per mm it travels in plane. The X/Y-repeated pure-Z plunge is the
-            // limiting case. Such a move must never stitch two passes into one run:
-            // a jog below the window lets the chord jump across it, so one pass end
-            // reads as a 180 deg reversal at both of its ends and the profile floor
-            // lands on the whole row on each side of it. In scan mode there is no
-            // step-over: the steep short step IS the cutting path, so it pushes.
-            if xy_step > TOL_MM
-                && (d3
-                    || xy_step >= p.window_mm
-                    || (target.2 - last.2).abs() * 2.0 <= xy_step)
-            {
-                group.push(last, target, processed);
-            } else if cc.contains_key(&'Z') && (target.2 - last.2).abs() > TOL_MM {
-                // X/Y repeated with only Z moving: that is a plunge, not a zero
-                // length cut. It must never inherit a corner feed (the converter
-                // times it in 3D), so the run ends here. An unchanged Z word is
-                // not a plunge: the same position written twice must not break
-                // the run (the segment it would add is zero length anyway).
-                // A downward plunge on a line that moves nothing but Z also
-                // halves the feed of the move that parks the tool over the dive
-                // point: the machine must not enter a new depth at full cutting
-                // speed. Only that one line. A jog carries XY motion and is a
-                // step-over, not a dive; a retract (Z up) or a level change at
-                // a rapid (FASTABS reopens the run with no prior line) never
-                // triggers it.
-                let diving = xy_step <= TOL_MM && target.2 - last.2 < 0.0;
-                let park_line = group.lines.last().copied();
-                group.flush(&mut plan, &p, d3);
-                if diving {
-                    if let Some(line) = park_line {
-                        let f = plan
-                            .factors
-                            .get(&line)
-                            .copied()
-                            .unwrap_or(1.0)
-                            .min(PLUNGE_PRE_FEED);
-                        plan.factors.insert(line, f);
+            match move_deltas(&pos, &cc) {
+                // The move starts from a point the analyser cannot place
+                // (a G53 block or an offset switch that no move has
+                // re-established yet): no segment may bridge onto it, so the
+                // run picks up from the move that starts at this endpoint.
+                None => group.flush(&mut plan, &p, d3),
+                Some((xy_step, dz)) => {
+                    if xy_step > TOL_MM
+                        && ((d3 && pos.ok[2])
+                            || xy_step >= p.window_mm
+                            || dz.map_or(false, |dz| dz.abs() * 2.0 <= xy_step))
+                    {
+                        group.push(pos.xyz, target, processed);
+                    } else if cc.contains_key(&'Z') && dz.map_or(true, |dz| dz.abs() > TOL_MM) {
+                        // X/Y repeated with Z moving — or with a Z word whose
+                        // step cannot even be measured (unknown start): that
+                        // is a plunge, not a zero length cut. It must never
+                        // inherit a corner feed (the converter times it in
+                        // 3D), so the run ends here. An unchanged Z word is
+                        // not a plunge: the same position written twice must
+                        // not break the run (the segment it would add is zero
+                        // length anyway). A downward plunge on a line that
+                        // moves nothing but Z also halves the feed of the move
+                        // that parks the tool over the dive point: the machine
+                        // must not enter a new depth at full cutting speed.
+                        // Only that one line. A jog carries XY motion and is a
+                        // step-over, not a dive; a retract (Z up), a level
+                        // change at a rapid (FASTABS reopens the run with no
+                        // prior line), or a dive reached with the Z step
+                        // unmeasurable never trigger the halving.
+                        let diving = xy_step <= TOL_MM && dz.map_or(false, |dz| dz < 0.0);
+                        let park_line = group.lines.last().copied();
+                        group.flush(&mut plan, &p, d3);
+                        if diving {
+                            if let Some(line) = park_line {
+                                let f = plan
+                                    .factors
+                                    .get(&line)
+                                    .copied()
+                                    .unwrap_or(1.0)
+                                    .min(PLUNGE_PRE_FEED);
+                                plan.factors.insert(line, f);
+                            }
+                        }
                     }
+                    // A duplicate point with no Z change is neither: it is
+                    // skipped and the run continues, so it cannot break a
+                    // corner in two.
                 }
             }
-            // A duplicate point with no Z change is neither: it is skipped and the
-            // run continues, so it cannot break a corner in two.
-            last = target;
+            pos.apply(&cc);
+        } else if line.starts_with("FASTABS") {
+            end_run!();
+            let cc = parse_coord(line, &['X', 'Y', 'Z']);
+            pos.apply(&cc);
         } else if line.starts_with("CWABS") || line.starts_with("CCWABS") {
+            end_run!();
             // An arc is one input line but many G1 moves in linearised output, so
             // it gets a single factor of its own, keyed by that line: a tight
             // rounded U-turn must slow down even in G1 mode.
-            group.flush(&mut plan, &p, d3);
             let cc = parse_coord(line, &['X', 'Y', 'Z']);
             let ij = parse_coord(line, &['I', 'J']);
             let end = (
-                cc.get(&'X').copied().unwrap_or(last.0),
-                cc.get(&'Y').copied().unwrap_or(last.1),
+                cc.get(&'X').copied().unwrap_or(pos.xyz.0),
+                cc.get(&'Y').copied().unwrap_or(pos.xyz.1),
             );
-            let arc_z = cc.get(&'Z').copied().unwrap_or(last.2);
             let center = (
                 ij.get(&'I').copied().unwrap_or(0.0),
                 ij.get(&'J').copied().unwrap_or(0.0),
             );
-            let start = last;
+            let start = pos.xyz;
             let r = (start.0 - center.0).hypot(start.1 - center.1);
             let r_end = (end.0 - center.0).hypot(end.1 - center.1);
             // The I/J centre has to be the centre of THIS block's arc. An
@@ -681,16 +697,19 @@ pub fn analyze_with(text: &str, params: &CornerParams) -> CornerPlan {
             } else {
                 0.0
             };
-            if r > TOL_MM && circular && turn_deg > p.min_turn_deg {
+            // A start point invalidated by G53 or an offset switch makes the
+            // radius (and with it the factor) a guess about geometry the
+            // converter cannot place: claim nothing.
+            if pos.ok[0] && pos.ok[1] && r > TOL_MM && circular && turn_deg > p.min_turn_deg {
                 let f = radius_factor(r, p.arc_full_radius_mm, floor);
                 if f < 1.0 - MIN_REDUCTION {
                     plan.factors.insert(processed, f);
                     plan.arcs += 1;
                 }
             }
-            last = (end.0, end.1, arc_z);
+            pos.apply(&cc);
         } else if line.starts_with("SPINDLE ") {
-            group.flush(&mut plan, &p, d3);
+            end_run!();
         } else if line.starts_with("VEL") {
             // VEL deliberately does not split: the factors are relative to whatever
             // feed is in force when the line is emitted, so the geometry (and the
@@ -698,8 +717,20 @@ pub fn analyze_with(text: &str, params: &CornerParams) -> CornerPlan {
         } else {
             // Any other command (tool change, plane, end of program, an ISEL code
             // this build does not know) ends the run: two XY moves are never
-            // bridged across a command whose meaning is not understood.
-            group.flush(&mut plan, &p, d3);
+            // bridged across a command whose meaning is not understood. The
+            // coordinate-state commands among them also move the work datum:
+            // a G53 block voids the work value of the axes it moved, and
+            // activating another G54-G59.9 offset voids the whole position.
+            end_run!();
+            if let Some(code) = line.strip_prefix('@') {
+                if let Some(rest) = code.strip_prefix("G53") {
+                    pos.invalidate(&parse_coord(&format!("G53{}", rest), &['X', 'Y', 'Z']));
+                } else if let Some(g) = wcs_of(code) {
+                    if active_wcs.replace(g) != Some(g) {
+                        pos.ok = [false; 3];
+                    }
+                }
+            }
         }
     }
     group.flush(&mut plan, &p, d3);
@@ -715,54 +746,189 @@ const Z_SYNC_MIN: f64 = 0.003;
 /// direction within 6 deg and Z adds nothing the 2D geometry would miss.
 const Z_SYNC_RATIO: f64 = 0.1;
 
-/// Minimum simultaneous steps before a file may switch to 3D scan mode. Below
+/// Minimum simultaneous steps before a run may switch to 3D scan mode. Below
 /// it a program is a test fixture or a short ramp, and its individual moves
-/// must not flip the file's geometry.
+/// must not flip the geometry of everything around it.
 const SCAN_MIN_SYNC: usize = 200;
 
-/// Detect a simultaneous-XYZ surface scan from whole-file move statistics. A
-/// scan step is a sub-window XY step that also carries real Z motion
-/// (`xy_step < window` and `|dz| > max(Z_SYNC_MIN, Z_SYNC_RATIO * xy_step)`);
-/// the file is a scan when at least `SCAN_MIN_SYNC` such steps exist and they
-/// are at least 60 % of all XY-moving MOVEABS lines. Contour programs stay
-/// XY-only: their rows cut at constant Z (dz = 0), Z moves live in pure-Z
-/// dives or shallow ramps, and a depth jog, even a steep one, is a minority
-/// against the rows it steps over — so the XY geometry and the goldens are
-/// untouched. shortcut: the decision is file-wide; move to per-run detection
-/// when a measured half contour, half scan file shows it matters.
-fn is_scan(text: &str, p: &CornerParams) -> bool {
-    let mut pos = (0.0f64, 0.0f64, 0.0f64);
-    let mut sync: usize = 0;
-    let mut xy_moves: usize = 0;
+/// Work-position tracking for the analyser: a value per axis plus whether
+/// that value still carries work-coordinate meaning. A G53 block leaves the
+/// axes it moved outside the work system; switching to another G54-G59.9
+/// offset loses every axis (the converter never sees the offset tables that
+/// would carry a point from one system to the next). Only an explicit
+/// command of the axis re-establishes it, and the analyser never builds
+/// geometry out of an invalidated coordinate.
+#[derive(Clone, Copy)]
+struct WorkPos {
+    xyz: (f64, f64, f64),
+    ok: [bool; 3],
+}
+
+impl WorkPos {
+    fn new() -> Self {
+        WorkPos {
+            xyz: (0.0, 0.0, 0.0),
+            ok: [true; 3],
+        }
+    }
+    /// MOVEABS/FASTABS semantics: a commanded axis lands at its value and is
+    /// known again; an axis without a word is where the machine already was,
+    /// known exactly as well as it was before the line.
+    fn apply(&mut self, cc: &HashMap<char, f64>) {
+        if let Some(v) = cc.get(&'X') {
+            self.xyz.0 = *v;
+            self.ok[0] = true;
+        }
+        if let Some(v) = cc.get(&'Y') {
+            self.xyz.1 = *v;
+            self.ok[1] = true;
+        }
+        if let Some(v) = cc.get(&'Z') {
+            self.xyz.2 = *v;
+            self.ok[2] = true;
+        }
+    }
+    /// The axes a G53 block moved have left the work system.
+    fn invalidate(&mut self, cc: &HashMap<char, f64>) {
+        if cc.contains_key(&'X') {
+            self.ok[0] = false;
+        }
+        if cc.contains_key(&'Y') {
+            self.ok[1] = false;
+        }
+        if cc.contains_key(&'Z') {
+            self.ok[2] = false;
+        }
+    }
+}
+
+/// The deltas of a MOVEABS/FASTABS line measured from `pos` as it was before
+/// the move: an axis without a word does not move (delta 0, whatever its
+/// value), an axis with a word needs a known start or its travel is
+/// unknowable. Returns (xy_step, dz); dz is None when the Z step cannot be
+/// measured, and the whole result is None when XY is.
+fn move_deltas(pos: &WorkPos, cc: &HashMap<char, f64>) -> Option<(f64, Option<f64>)> {
+    let dx = match cc.get(&'X') {
+        Some(t) => {
+            if pos.ok[0] {
+                *t - pos.xyz.0
+            } else {
+                return None;
+            }
+        }
+        None => 0.0,
+    };
+    let dy = match cc.get(&'Y') {
+        Some(t) => {
+            if pos.ok[1] {
+                *t - pos.xyz.1
+            } else {
+                return None;
+            }
+        }
+        None => 0.0,
+    };
+    let dz = match cc.get(&'Z') {
+        Some(t) => {
+            if pos.ok[2] {
+                Some(*t - pos.xyz.2)
+            } else {
+                None
+            }
+        }
+        None => Some(0.0),
+    };
+    Some((dx.hypot(dy), dz))
+}
+
+/// G54..G59.9 as a value read from a pass-through code ("G54", "G59.1");
+/// G53 and everything else give None.
+fn wcs_of(code: &str) -> Option<f64> {
+    match code.strip_prefix("G5") {
+        Some(r) => match r.parse::<f64>() {
+            Ok(v) if (54.0..=59.9).contains(&(50.0 + v)) => Some(50.0 + v),
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+/// Detect a simultaneous-XYZ surface scan per machining run, not per file.
+/// A run is the MOVEABS stream between the commands that end an operation —
+/// rapids, arc commands, spindle commands and every pass-through block
+/// (@G43/G49/G53, G54-G59.9, tool changes, M codes, anything unimplemented);
+/// a feed change does not end it. A scan step is a sub-window XY step that
+/// also carries real Z motion (`xy < window` and `|dz| > max(Z_SYNC_MIN,
+/// Z_SYNC_RATIO * xy)`); the run is a scan when at least `SCAN_MIN_SYNC`
+/// such steps exist and they are at least 60 % of the run's XY-moving moves.
+/// A step whose start axis was lost to a G53 block or an offset switch is
+/// neither scan step nor contour move: it cannot be measured, and it is left
+/// out of both counts. Contour runs stay XY-only: their rows cut at constant
+/// Z (dz = 0), Z moves live in pure-Z dives or shallow ramps, and a depth
+/// jog, even a steep one, is a minority against the rows it steps over — so
+/// the XY geometry and the goldens are untouched.
+/// Per-run detection is what keeps the two operations of a mixed program
+/// apart: under the old file-wide rule one long scan put an unrelated planar
+/// raster into 3D mode (its depth jogs stopped splitting the rows, and the
+/// Z reversal of a neighbouring scan could bleed onto contour lines).
+/// Returns each run's mode keyed by the processed line of its first MOVEABS.
+fn scan_runs(text: &str, p: &CornerParams) -> HashMap<u64, bool> {
+    let mut runs: HashMap<u64, bool> = HashMap::new();
+    let mut pos = WorkPos::new();
+    let mut active_wcs: Option<f64> = None;
+    // processed line of the current run's first MOVEABS, 0 = between runs
+    let mut key: u64 = 0;
+    let (mut sync, mut xy_moves) = (0usize, 0usize);
+    let mut processed: u64 = 0;
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with(';') {
             continue;
         }
-        let cc = parse_coord(line, &['X', 'Y', 'Z']);
-        let next = (
-            cc.get(&'X').copied().unwrap_or(pos.0),
-            cc.get(&'Y').copied().unwrap_or(pos.1),
-            cc.get(&'Z').copied().unwrap_or(pos.2),
-        );
+        processed += 1;
         if line.starts_with("MOVEABS") {
-            let xy = (next.0 - pos.0).hypot(next.1 - pos.1);
-            if xy > TOL_MM {
-                xy_moves += 1;
-                if xy < p.window_mm && (next.2 - pos.2).abs() > Z_SYNC_MIN.max(Z_SYNC_RATIO * xy) {
-                    sync += 1;
+            if key == 0 {
+                key = processed;
+            }
+            let cc = parse_coord(line, &['X', 'Y', 'Z']);
+            if let Some((xy, dz)) = move_deltas(&pos, &cc) {
+                if xy > TOL_MM {
+                    xy_moves += 1;
+                    if xy < p.window_mm
+                        && dz.map_or(false, |dz| dz.abs() > Z_SYNC_MIN.max(Z_SYNC_RATIO * xy))
+                    {
+                        sync += 1;
+                    }
                 }
             }
+            pos.apply(&cc);
+            continue;
         }
-        if line.starts_with("MOVEABS")
-            || line.starts_with("FASTABS")
-            || line.starts_with("CWABS")
-            || line.starts_with("CCWABS")
-        {
-            pos = next;
+        if line.starts_with("VEL") {
+            continue; // a feed change does not end a run
+        }
+        // every other command ends the operation these statistics describe
+        if key != 0 {
+            runs.insert(key, sync >= SCAN_MIN_SYNC && sync * 5 >= xy_moves * 3);
+            key = 0;
+            (sync, xy_moves) = (0, 0);
+        }
+        if let Some(code) = line.strip_prefix('@') {
+            if let Some(rest) = code.strip_prefix("G53") {
+                pos.invalidate(&parse_coord(&format!("G53{}", rest), &['X', 'Y', 'Z']));
+            } else if let Some(g) = wcs_of(code) {
+                if active_wcs.replace(g) != Some(g) {
+                    pos.ok = [false; 3];
+                }
+            }
+        } else if line.starts_with("FASTABS") || line.starts_with("CWABS") || line.starts_with("CCWABS") {
+            pos.apply(&parse_coord(line, &['X', 'Y', 'Z']));
         }
     }
-    sync >= SCAN_MIN_SYNC && sync * 5 >= xy_moves * 3
+    if key != 0 {
+        runs.insert(key, sync >= SCAN_MIN_SYNC && sync * 5 >= xy_moves * 3);
+    }
+    runs
 }
 
 /// Turn (degrees) at each vertex between the two segments that meet there, with

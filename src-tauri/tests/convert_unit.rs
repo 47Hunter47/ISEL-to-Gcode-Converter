@@ -234,3 +234,101 @@ fn direct_full_circle_arc_is_emitted_as_two_semicircles() {
     assert!(ngc.iter().any(|l| l.ends_with("F1500")), "{ngc:?}");
     assert!(logs.iter().any(|l| l.contains("unusable")), "{logs:?}");
 }
+
+// ── coordinate-state and cycle time (G53 / G54-G59.9) ───────────────────────
+// A movement may enter the time estimate only when the start of every axis
+// its words name is known; unknown travel is left out, never invented.
+// FASTABS already honored this after G53; MOVEABS must too, and axis by axis.
+fn g53_time(text: &str) -> f64 {
+    run(&format!("VEL 16667\n{}\n", text), false).2
+}
+
+#[test]
+fn moveabs_after_g53_is_untimed_until_its_start_is_known_again() {
+    let feed = 16667.0 / 16.6667;
+    // X/Y start unknown: the move that re-establishes them has no
+    // measurable length; the next move does.
+    let t = g53_time("@G53 G0 X145.000 Y24.000\nMOVEABS X12000 Z10500\nMOVEABS X20000");
+    assert!((t - 8.0 / feed).abs() < 1e-9, "{} != {}", t, 8.0 / feed);
+    // Y only, then X only: each move re-establishes only its own axis, so
+    // the X move from the still-unknown machine X is untimed as well.
+    let t = g53_time("@G53 G0 X145.000 Y24.000\nMOVEABS Y10000\nMOVEABS X5000\nMOVEABS Y20000");
+    assert!((t - 10.0 / feed).abs() < 1e-9, "{}", t);
+    // Z was untouched by that G53: a pure-Z move keeps its known start and
+    // its time even while X/Y are still unknown.
+    let t = g53_time("@G53 G0 X145.000 Y24.000\nMOVEABS Z10500");
+    assert!((t - 10.5 / feed).abs() < 1e-9, "{}", t);
+    // a full XY move: untimed itself, it makes the following move measurable.
+    let t = g53_time("@G53 G0 X145.000 Y24.000\nMOVEABS X12000 Y10000\nMOVEABS X20000 Y10000");
+    assert!((t - 8.0 / feed).abs() < 1e-9, "{}", t);
+    // G53 Z only: XY never went unknown, so XY moves keep their time.
+    let t = g53_time("@G53 G1 Z-60000\nMOVEABS X12000\n");
+    assert!((t - 12.0 / feed).abs() < 1e-9, "{}", t);
+}
+
+#[test]
+fn fastabs_after_g53_times_only_known_starts() {
+    // Z-only machine move: the rapid's XY start is still known.
+    let t = g53_time("@G53 G0 Z-60.000\nFASTABS X12000 Y10000");
+    let want = 12f64.hypot(10.0) / RAPID_FEED;
+    assert!((t - want).abs() < 1e-9, "{} != {}", t, want);
+    // XY machine move: the rapid that re-establishes XY is untimed, the
+    // next rapid is measured from it.
+    let t = g53_time("@G53 G0 X145.000 Y24.000\nFASTABS X12000 Y10000\nFASTABS X20000 Y10000");
+    assert!((t - 8.0 / RAPID_FEED).abs() < 1e-9, "{}", t);
+}
+
+#[test]
+fn work_offset_change_invalidates_time_until_the_axes_are_commanded() {
+    let feed = 16667.0 / 16.6667;
+    // G54 makes every axis unknown (no offset table); the moves that command
+    // X/Y, then Z, pay their own unknown starts; then everything times again.
+    let t = g53_time("@G54\nMOVEABS X10000 Y10000\nMOVEABS X20000 Y10000 Z-5000\nMOVEABS Y20000");
+    assert!((t - 10.0 / feed).abs() < 1e-9, "{}", t);
+    // restating the SAME offset does not cost the knowledge a move restored.
+    let t = g53_time("@G54\nMOVEABS X10000\n@G54\nMOVEABS X20000");
+    assert!((t - 10.0 / feed).abs() < 1e-9, "{}", t);
+    // switching to a DIFFERENT offset costs it again.
+    let t = g53_time("@G54\nMOVEABS X10000\n@G55\nMOVEABS X20000");
+    assert!((t - 0.0).abs() < 1e-9, "{}", t);
+}
+
+#[test]
+fn arcs_reject_unknown_starts_and_place_known_ones() {
+    let feed = 16667.0 / 16.6667;
+    // run() maps a failed conversion to -1.0: an arc that would have to read
+    // a half-unknown start must fail, not guess.
+    let (ngc, _, t) = run("VEL 16667\nMOVEABS X0 Y0 Z5000\n@G53 G0 X145.000 Y24.000\nMOVEABS X12000\nCWABS X20000 Y10000 I16000 J10000\n", false);
+    assert_eq!(t, -1.0, "arc from a half-known start must be refused: {}", ngc);
+    // the error itself names the line (drive rewrite_to_isel upstream; here
+    // the engine must refuse a hand-written @ stream too):
+    let err = {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let id = N.fetch_add(1, Ordering::Relaxed);
+        let inp = std::env::temp_dir().join(format!("isel_t_g53arc_{}.isel", id));
+        let outp = std::env::temp_dir().join(format!("isel_t_g53arco_{}.ngc", id));
+        std::fs::write(&inp, "VEL 16667\n@G53 G0 X145.000 Y24.000\nMOVEABS X12000\nCWABS X20000 Y10000 I16000 J10000\n").unwrap();
+        let mut none: Option<Box<dyn FnMut(f64, &str)>> = None;
+        let r = convert_file(inp.to_str().unwrap(), outp.to_str().unwrap(), false, None,
+                             &mut |_: &str| {}, &mut none);
+        std::fs::remove_file(&inp).ok(); std::fs::remove_file(&outp).ok();
+        r.unwrap_err()
+    };
+    assert!(err.contains("line 4") && err.contains("unknown") && err.contains("CWABS"), "{}", err);
+    // fully re-positioned: the arc is timed from its TRUE start (r=4 semicircle)
+    let (_, _, t) = run("VEL 16667\n@G53 G0 X145.000 Y24.000\nMOVEABS X12000 Y10000\nCWABS X20000 Y10000 I16000 J10000\n", false);
+    assert!((t - 4.0 * std::f64::consts::PI / feed).abs() < 1e-5, "{}", t);
+    // Z-only G53: XY arcs stay placeable and their polyline carries no Z word
+    // (the machine holds its own height, as the source's modal Z did). The
+    // dive, the XY move and the arc all time normally: only Z went unknown.
+    let (ngc, _, t) = run("VEL 16667\nMOVEABS X0 Y0 Z5000\n@G53 G0 Z-60.000\nMOVEABS X12000 Y10000\nCWABS X20000 Y10000 I16000 J10000\n", false);
+    let want = (5.0 + 12f64.hypot(10.0) + 4.0 * std::f64::consts::PI) / feed;
+    assert!((t - want).abs() < 1e-5, "{} != {}", t, want);
+    assert!(ngc.contains(" Y14.000\n") || ngc.contains(" Y14.000\r\n"), "{}", ngc);
+    let arc_part = ngc.split("G1 X12.000 Y10.000\r\n").last().unwrap_or_default();
+    assert!(!arc_part.contains("Z"), "stale Z leaked into the arc:\n{}", arc_part);
+    // an arc that DOES command Z against an unknown start height is refused
+    let (_, _, t) = run("VEL 16667\n@G53 G0 Z-60.000\nCWABS X10000 Y0 I5000 J0 Z-60000\n", false);
+    assert_eq!(t, -1.0);
+}

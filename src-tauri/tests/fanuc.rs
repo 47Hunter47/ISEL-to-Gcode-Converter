@@ -174,6 +174,97 @@ fn tool_preselect_on_its_own_block_reaches_the_change() {
     assert_eq!(got.lines().next().unwrap(), "@G59.1");
 }
 
+// ── Stage 1A: axis-aware position validity after G53 ────────────────────────
+// A G53 block or a work-offset change leaves the work coordinates of the axes
+// it touched unknown. A later move may re-establish only the axes it commands;
+// an arc must never be resolved from a stale coordinate.
+#[test]
+fn a_z_move_after_g53_does_not_re_establish_xy_for_an_arc() {
+    // G1 Z10.5 restores Z only: the arc start XY was lost with the G53 block.
+    let e = rewrite_to_isel(
+        "O1\nG90 G0 X0. Y0.\nG53 G0 X145. Y24.\nG1 Z10.5 F300.\nG2 X20. Y20. I5. J0.\nM30\n",
+    )
+    .unwrap_err();
+    assert!(
+        e.contains("line 5") && e.contains("arc start position unknown") && e.contains("X and Y"),
+        "{}",
+        e
+    );
+    assert!(e.contains("G2 X20. Y20. I5. J0."), "block not quoted: {}", e);
+}
+
+#[test]
+fn an_x_only_move_after_g53_leaves_y_unknown() {
+    let e = rewrite_to_isel(
+        "O1\nG90 G0 X0. Y0.\nG53 G0 X145. Y24.\nG1 X12. F300.\nG2 X20. Y20. I5. J0.\nM30\n",
+    )
+    .unwrap_err();
+    assert!(
+        e.contains("line 5") && e.contains("arc start position unknown") && e.contains("Y"),
+        "{}",
+        e
+    );
+}
+
+#[test]
+fn a_full_xy_move_after_g53_re_establishes_the_arc_start() {
+    // the valid program is not rejected for containing a G53: only the
+    // operation that needed the lost knowledge is.
+    let got = rewrite_to_isel(
+        "O1\nG90 G0 X0. Y0.\nG53 G0 X145. Y24.\nG1 X12. Y10. F300.\nG2 X20. Y20. I5. J0.\nM30\n",
+    )
+    .unwrap();
+    assert!(got.contains("CWABS X20000 Y20000 I17000 J10000"), "{}", got);
+}
+
+#[test]
+fn g53_invalidates_only_the_axes_it_moves() {
+    // Z-only machine move: the XY knowledge survives, the arc resolves.
+    let got = rewrite_to_isel("O1\nG00 X10. Y10.\nG53 G0 Z-60.\nG2 X20. Y20. I15. J10.\nM30\n")
+        .unwrap();
+    assert!(got.contains("CWABS X20000 Y20000 I25000 J20000"), "{}", got);
+    // X/Y machine move: the arc is rejected even though X/Y reappear in it —
+    // they are the arc's ENDPOINT, its start is the machine point.
+    must_err("G00 X10. Y10.\nG53 G0 X145. Y24.\nG2 X20. Y20. I15. J10.", "arc start position unknown");
+    // X/Y/Z machine move: even the arc's own Z word cannot be checked against
+    // the (unknown) start height.
+    must_err(
+        "G00 X10. Y10. Z5.\nG53 G1 X145. Y24. Z-60. F300.\nG2 X20. Y20. I15. J10. Z-60.",
+        "arc start position unknown",
+    );
+    // ... while the same machine move followed by a commanded XY keeps going:
+    rewrite_to_isel("O1\nG00 X10. Y10. Z5.\nG53 G1 X145. Y24. Z-60. F300.\nG0 X0. Y0.\nG2 X20. Y20. I15. J10.\nM30\n")
+        .unwrap();
+}
+
+// ── Stage 1B: work-offset changes and coordinate validity ───────────────────
+// The converter owns no offset table, so switching the active work system
+// relocates the physical position out of its reach: every axis goes unknown
+// until an absolute move commands it. The G54-G59.9 line itself always
+// survives, repeated or not.
+#[test]
+fn work_offset_change_invalidates_position_until_re_established() {
+    // full XY move: the arc resolves again
+    rewrite_to_isel("O1\nG00 X10. Y10.\nG55\nG1 X12. Y10. F300.\nG2 X20. Y20. I5. J0.\nM30\n")
+        .unwrap();
+    // X only: Y stays unknown
+    must_err("G00 X10. Y10.\nG55\nG1 X12. F300.\nG2 X20. Y20. I5. J0.", "arc start position unknown");
+    // Z only: XY stay unknown
+    must_err("G00 X10. Y10.\nG55\nG1 Z-1. F300.\nG2 X20. Y20. I5. J0.", "arc start position unknown");
+    // switching between two offsets costs the XY knowledge again
+    let e = rewrite_to_isel(
+        "O1\nG55\nG00 X10. Y10.\nG54\nG00 X10. Y10.\nG56\nG2 X20. Y20. I15. J10.\nM30\n",
+    )
+    .unwrap_err();
+    assert!(e.contains("arc start position unknown"), "{}", e);
+    // restating the SAME offset is not a change and costs nothing
+    rewrite_to_isel("O1\nG54\nG00 X10. Y10.\nG54\nG2 X20. Y20. I15. J10.\nM30\n").unwrap();
+    // both G5x lines of the switch survive in source order
+    let got = rewrite_to_isel("O1\nG00 X10. Y10.\nG54\nG01 X12. F300.\nG55\nG01 X13.\nM30\n").unwrap();
+    assert!(got.contains("@G54") && got.contains("@G55"), "{}", got);
+    assert!(got.find("@G54").unwrap() < got.find("@G55").unwrap(), "{}", got);
+}
+
 #[test] fn g43_h_and_g49_survive_in_order() {
     let got = rewrite_to_isel(
         "O1\nG90 G00 X0. Y0.\nG49\nG1 Z-1. F200.\nG43 H1\nG1 Z-2.\nG49\nG1 Z-3.\nM30\n",

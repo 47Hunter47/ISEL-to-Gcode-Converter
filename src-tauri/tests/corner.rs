@@ -2047,3 +2047,219 @@ fn a_contour_raster_with_depth_jogs_stays_xy_only() {
     assert!(!p.scan3d, "a jogged raster is not a scan");
     assert!(p.factors.is_empty(), "jogged rows must keep their feed: {:?}", p.factors);
 }
+
+// ── coordinate state: G53 and work-offset switches ────────────────────────
+// The analyser flushes at every pass-through line, but flushing is not
+// enough: after a machine-coordinate move or an offset switch the old X/Y
+// belongs to a different system, and a chord bridged across it would read
+// as a fictitious corner that exists in no work coordinates at all.
+// ISEL coordinates are microns: 20000 = 20 mm.
+
+#[test]
+fn no_false_corner_across_a_machine_coordinate_move() {
+    let with_g53 = "\
+FASTABS X0 Y0 Z0
+MOVEABS X20000 Y0 Z0
+MOVEABS X40000 Y0 Z0
+@G53 G0 X145000 Y24000
+MOVEABS X40000 Y10000 Z0
+MOVEABS X40000 Y30000 Z0
+MOVEABS X20000 Y30000 Z0
+M30
+";
+    let without = analyze(&with_g53.replace("@G53 G0 X145000 Y24000\n", ""));
+    // Without the block the program is one continuous path: right-angle
+    // turns at (40, 0) - its MOVEABS is line 3 - and at (40, 30) - line 5.
+    assert_eq!(without.corners, 2, "{:?}", without.factors);
+    assert!(
+        without.factors.contains_key(&3) && without.factors.contains_key(&5),
+        "{:?}",
+        without.factors
+    );
+
+    let p = analyze(with_g53);
+    // The run before the G53 block ends there, the first MOVEABS after it
+    // starts from an unknown work X/Y so no chord bridges onto the machine
+    // point, and only once (40, 10) re-establishes XY does analysis resume:
+    // the genuine corner at (40, 30) - line 6 - is still found.
+    assert!(!p.factors.contains_key(&3), "fictitious corner across G53: {:?}", p.factors);
+    assert!(p.factors.contains_key(&6), "corner after re-establishment lost: {:?}", p.factors);
+    assert_eq!(p.corners, without.corners - 1, "{:?}", p.factors);
+}
+
+#[test]
+fn no_false_corner_across_a_work_offset_switch() {
+    let with_switch = "\
+@G54
+FASTABS X0 Y0 Z0
+MOVEABS X20000 Y0 Z0
+MOVEABS X40000 Y0 Z0
+@G55
+MOVEABS X40000 Y10000 Z0
+MOVEABS X40000 Y30000 Z0
+MOVEABS X20000 Y30000 Z0
+M30
+";
+    let without = analyze(&with_switch.replace("@G55\n", ""));
+    assert_eq!(without.corners, 2, "{:?}", without.factors);
+    assert!(
+        without.factors.contains_key(&4) && without.factors.contains_key(&6),
+        "{:?}",
+        without.factors
+    );
+
+    let p = analyze(with_switch);
+    // G55 moves the datum: (40, 0) means something else under G55, so no
+    // chord may end there, and the incoming chord of the next right-angle
+    // turn is unknowable too. The turn at (40, 30) - line 7 - is the one
+    // corner the machine can still be told about.
+    assert!(!p.factors.contains_key(&4), "fictitious corner across the switch: {:?}", p.factors);
+    assert!(p.factors.contains_key(&7), "corner after re-establishment lost: {:?}", p.factors);
+    assert_eq!(p.corners, without.corners - 1, "{:?}", p.factors);
+}
+
+#[test]
+fn an_unknown_z_blocks_the_plunge_feed_halving() {
+    // The downward-plunge rule halves the feed of the move that parks the
+    // tool over a dive. That rule is a claim about depth: with the work Z
+    // invalidated by a G53 block the dive depth is unknown, and the
+    // halving may not fire on an invented distance.
+    let blocked = "\
+FASTABS X0 Y0 Z0
+MOVEABS X20000 Y0 Z0
+MOVEABS X40000 Y0 Z0
+@G53 G0 Z25000
+MOVEABS X60000 Y0
+MOVEABS X60000 Y0 Z-5000
+M30
+";
+    let known = blocked.replace("@G53 G0 Z25000\n", "");
+    let k = analyze(&known);
+    assert!(
+        k.factors.contains_key(&4),
+        "the dive with a known Z must still halve the parking move: {:?}",
+        k.factors
+    );
+    let p = analyze(blocked);
+    assert!(p.factors.is_empty(), "unknown dive depth invented a feed change: {:?}", p.factors);
+}
+
+// ── per-operation classification of mixed 2D/3D programs ──────────────────
+
+/// The 400-step Z ridge as its own machining operation: FASTABS to the
+/// start, then the ridge steps (the same points `prog3` writes).
+fn scan_region() -> Vec<String> {
+    let pts = ridge(0.75);
+    let mut v = vec![String::from("FASTABS X0 Y0 Z0"), String::from("VEL 16667")];
+    for (x, y, z) in &pts[1..] {
+        v.push(format!("MOVEABS X{:.0} Y{:.0} Z{:.0}", x * 1000.0, y * 1000.0, z * 1000.0));
+    }
+    v
+}
+
+/// A planar raster: rows of 1.2 mm cuts at constant depth, each ending in
+/// the 0.15 mm XY / 0.15 mm Z depth jog, and one genuine right-angle turn
+/// with 1.2 mm legs inside row 2 at (2.7, 0.3).
+fn contour_region() -> Vec<String> {
+    let mut v = vec![String::from("FASTABS X0 Y0 Z0"), String::from("VEL 16667")];
+    let mut add = |x: f64, y: f64, z: f64| {
+        v.push(format!("MOVEABS X{:.0} Y{:.0} Z{:.0}", x * 1000.0, y * 1000.0, z * 1000.0));
+    };
+    for i in 1..=4 {
+        add(1.2 * i as f64, 0.0, -1.0);
+    }
+    add(4.95, 0.15, -1.15);
+    for i in (0..=3).rev() {
+        add(0.15 + 1.2 * i as f64, 0.15, -1.15);
+    }
+    add(0.3, 0.3, -1.3);
+    add(1.5, 0.3, -1.3);
+    add(2.7, 0.3, -1.3);
+    add(2.7, 1.5, -1.3);
+    add(2.85, 1.65, -1.45);
+    add(1.65, 1.65, -1.45);
+    add(0.45, 1.65, -1.45);
+    add(0.6, 1.8, -1.6);
+    add(1.8, 1.8, -1.6);
+    add(3.0, 1.8, -1.6);
+    add(4.2, 1.8, -1.6);
+    add(4.35, 1.95, -1.75);
+    for i in (0..=2).rev() {
+        add(0.75 + 1.2 * i as f64, 1.95, -1.75);
+    }
+    v
+}
+
+#[test]
+fn a_mixed_scan_contour_scan_file_is_classified_per_operation() {
+    let regions = vec![
+        scan_region(),
+        contour_region(),
+        vec![
+            String::from("FASTABS X50000 Y50000 Z3000"),
+            String::from("MOVEABS X50000 Y50000 Z-1000"),
+        ],
+        scan_region(),
+    ];
+    let mut mixed = String::new();
+    let mut shifts: Vec<u64> = Vec::new();
+    let mut lines_before = 0u64;
+    for r in &regions {
+        shifts.push(lines_before);
+        for l in r {
+            mixed.push_str(l);
+            mixed.push('\n');
+            lines_before += 1;
+        }
+    }
+    mixed.push_str("M30\n");
+
+    // The ground truth: every region analysed as its own program. The mixed
+    // file factors must be exactly these maps shifted by each region line
+    // offset - nothing invented at the boundaries, nothing bled from one
+    // operation into the next. Under the old file-wide mode the contour ran
+    // in 3D: its depth jogs stopped splitting the rows, row reversals gained
+    // corner feeds, and the scan factors followed.
+    let mut want: std::collections::HashMap<u64, f64> = std::collections::HashMap::new();
+    let mut corners = 0;
+    for (i, (r, sh)) in regions.iter().zip(&shifts).enumerate() {
+        let solo = analyze(&format!("{}\n", r.join("\n")));
+        if i == 1 {
+            assert!(!solo.scan3d, "a jogged raster must plan XY-only on its own");
+            assert_eq!(solo.corners, 1, "the contour real corner: {:?}", solo.factors);
+            assert!(solo.factors.values().all(|f| *f < 0.95), "{:?}", solo.factors);
+        }
+        if i == 0 || i == 3 {
+            assert!(solo.scan3d, "a 400-step ridge is a scan on its own");
+            assert!(!solo.factors.is_empty(), "a ridge scan must slow: {:?}", solo.factors);
+            assert!(solo.factors.values().all(|f| *f < 0.9), "{:?}", solo.factors);
+        }
+        corners += solo.corners;
+        for (k, f) in &solo.factors {
+            want.insert(*k + sh, *f);
+        }
+    }
+
+    let p = analyze(&mixed);
+    assert!(p.scan3d, "two scan runs make this a scanned file");
+    assert_eq!(
+        p.corners, corners,
+        "false corners between operations, or lost ones: {} vs {}",
+        p.corners, corners
+    );
+    assert_eq!(p.arcs, 0);
+    let mut diffs: Vec<(u64, Option<f64>, Option<f64>)> = Vec::new();
+    let mut keys: Vec<u64> = p.factors.keys().chain(want.keys()).copied().collect();
+    keys.sort_unstable();
+    keys.dedup();
+    for k in keys {
+        let a = p.factors.get(&k).copied();
+        let b = want.get(&k).copied();
+        if a != b {
+            diffs.push((k, a, b));
+        }
+    }
+    let n = diffs.len();
+    diffs.truncate(12);
+    assert!(n == 0, "map differs ({} entries): {:?}", n, diffs);
+}
