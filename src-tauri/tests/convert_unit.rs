@@ -410,10 +410,35 @@ fn partial_g53_keeps_the_axes_it_did_not_move_measurable() {
 
 #[test]
 fn plain_buffered_runs_keep_output_and_time() {
-    let (ngc, _, t) = run("FASTABS X0 Y0 Z0\nMOVEABS X10000 Y0 Z0\nMOVEABS X20000 Y0 Z0\n", true);
-    assert_eq!(ngc.matches("G1 X10.000\r\n").count(), 1, "{}", ngc);
-    assert_eq!(ngc.matches("G1 X20.000\r\n").count(), 1, "{}", ngc);
-    assert_eq!(t, 0.01 + 0.01);
+    // byte-exact golden for the buffered path itself (arc mode ON, every
+    // coordinate known): goldens pin the CWABS direct-arc road, nothing
+    // pinned MOVEABS-buffered G1 output until now. The Z-only line also
+    // pins the mid-run flush and the direct G1 it emits.
+    let (ngc, _, t) = run(
+        "FASTABS X0 Y0 Z0\nMOVEABS X10000 Y10000 Z0\nMOVEABS X20000 Y10000 Z0\n\
+         MOVEABS Y20000\nMOVEABS Z-5000\nMOVEABS X30000 Y30000 Z-5000\n",
+        true,
+    );
+    let want = concat!(
+        "N00001 G21\r\n",
+        "N00002 G17\r\n",
+        "N00003 G40\r\n",
+        "N00004 G49\r\n",
+        "N00005 G90\r\n",
+        "N00006 G94\r\n",
+        "N00007 G0 X0.000 Y0.000 Z0.000\r\n",
+        "N00008 F1000\r\n",
+        "N00009 G1 X10.000 Y10.000\r\n",
+        "N00010 G1 X20.000\r\n",
+        "N00011 G1 Y20.000\r\n",
+        "N00012 G1 Z-5.000\r\n",
+        "N00013 G1 X30.000 Y30.000\r\n",
+        "N00014 M05\r\n",
+        "N00015 M30\r\n",
+    );
+    assert_eq!(ngc, want);
+    let want_t = (200f64).sqrt() / 1000.0 + 0.01 + 0.01 + 0.005 + (200f64).sqrt() / 1000.0;
+    assert!((t - want_t).abs() < 1e-12, "{} != {}", t, want_t);
 }
 
 #[test]
