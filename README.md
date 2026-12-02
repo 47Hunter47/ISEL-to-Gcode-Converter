@@ -42,6 +42,14 @@ SolidWorks CAM post output) into standard G-code (NC) programs for CNC machines.
 
 > ⚠ The estimated program time is an approximation and may differ from actual machine time depending on machine parameters.
 
+> ℹ Antivirus programs that judge files by reputation (Avast and similar) may treat a
+> freshly downloaded copy of `ISEL_to_Gcode.exe` as suspicious on the first launch and
+> hold it for a scan. The exe arrives straight from GitHub with no installer, and its
+> Authenticode signature is self-signed (`CN=ISIN Heaters Ltd.`) rather than issued by a
+> commercial certificate authority, so no third party vouches for a brand-new build and
+> the scanner has never seen it. The scan will come back clean. If your antivirus
+> quarantined the file, restore or allow it; later launches run normally.
+
 ## Output format
 
 Programs start with a standard header and end with spindle stop:

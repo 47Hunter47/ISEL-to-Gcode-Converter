@@ -34,6 +34,23 @@ const stem = (path: string) => {
 
 const modeLabel = (arcs: boolean) => (arcs ? "G2/G3 arc commands" : "G1 linearised");
 
+// The preview engine is WebGL, so WebView2's ANGLE string names the GPU it will run on.
+// ANGLE wraps the model as "vendor, MODEL (0xDEVICEID) driver, driver" — only the model
+// matters; SwiftShader / Basic Render mean the GPU path is not available.
+const detectGpu = (): string => {
+  try {
+    const gl = document.createElement("canvas").getContext("webgl");
+    if (!gl) return "SOFTWARE";
+    const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+    if (!dbg) return "GPU";
+    const inner = String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL)).replace(/^ANGLE \((.*)\)$/, "$1");
+    const name = (inner.split(",")[1] || inner).replace(/\s*(\(0x[0-9A-Fa-f]+\)|Direct3D\d+).*$/, "").trim();
+    return /SwiftShader|Basic Render/i.test(name) ? "SOFTWARE" : name || "GPU";
+  } catch {
+    return "N/A";
+  }
+};
+
 const CORNER_FIELDS = [
   { key: "windowMm", label: "Direction window (mm)" },
   { key: "minTurnDeg", label: "Min turn angle (°)" },
@@ -67,6 +84,7 @@ export default function App() {
   const [msg, setMsg] = useState<DialogMsg | null>(null);
   const [dropping, setDropping] = useState(false);
   const [version, setVersion] = useState("");
+  const [gpu] = useState(detectGpu);
   const [page, setPage] = useState<Page>("converter");
   const [toolpathVisible, setToolpathVisible] = useState(true);
 
@@ -346,6 +364,12 @@ export default function App() {
                 <span className="text-[11px] text-slate-500">Runtime</span>
                 <span className="font-mono text-[11px] text-emerald-300">{busy ? "BUSY" : "READY"}</span>
               </div>
+              <div className="mt-2 flex items-center justify-between gap-2">
+                <span className="text-[11px] text-slate-500">GPU</span>
+                <span className="min-w-0 truncate text-right font-mono text-[11px] text-cyan-100" title={gpu}>
+                  {gpu}
+                </span>
+              </div>
               <div className="connection-rule mt-3" />
               <div className="mt-2 flex items-center justify-between text-[10px] text-slate-600">
                 <span>DESKTOP MODE</span>
@@ -527,47 +551,6 @@ export default function App() {
             <div className="dashboard-layout flex min-h-0 flex-1 flex-col gap-3">
               <div className="dashboard-grid grid min-h-0 flex-1 gap-3 md:grid-cols-[minmax(280px,0.78fr)_minmax(0,1.55fr)]">
                 <div className="flex min-h-0 flex-col gap-3 overflow-y-auto">
-                  <section className="tech-panel shrink-0">
-                    <div className="panel-heading">
-                      <div className="flex items-center gap-2">
-                        <FolderOpen size={16} className="text-cyan-300" />
-                        <span className="panel-title">INPUT SOURCE</span>
-                      </div>
-                      <span className="panel-tag">AUTO DETECT</span>
-                    </div>
-                    <div className="p-3.5">
-                      <label className="field-label" htmlFor="source-file">ISEL / CAM / FANUC FILE</label>
-                      <div className="mt-2 flex items-center gap-2">
-                        <Input
-                          id="source-file"
-                          value={input}
-                          onChange={(e) => setInput(e.target.value)}
-                          disabled={busy}
-                          spellCheck={false}
-                          className="tech-input min-w-0 flex-1 font-mono text-[11px]"
-                          placeholder="Drop a source file or browse..."
-                        />
-                        <Button
-                          variant="secondary"
-                          size="icon"
-                          disabled={busy}
-                          onClick={browse}
-                          aria-label="Browse for input file"
-                          className="scada-icon-button size-9"
-                        >
-                          <FolderOpen size={16} />
-                        </Button>
-                      </div>
-                      <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-                        <span className="text-[10px] text-slate-600">SUPPORTED: .ISEL · .NCP · .NC</span>
-                        <span className="inline-flex items-center gap-1.5 text-[10px] font-medium tracking-wider text-cyan-200">
-                          <span className="status-led status-led-blue" />
-                          {input ? (input.split(".").pop()?.toUpperCase() || "FILE") + " SOURCE" : "AWAITING FILE"}
-                        </span>
-                      </div>
-                    </div>
-                  </section>
-
                   <section className="tech-panel shrink-0">
                     <div className="panel-heading">
                       <div className="flex items-center gap-2">
