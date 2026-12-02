@@ -1,8 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
-import { Label } from "@/components/ui/label";
 import { api } from "./lib/api";
 import { parsePreviewPayload, rgbCss, type GLPalette, type GLPayload } from "./lib/glpayload";
 import { cameraMatrix, viewBasis } from "./lib/preview3d";
@@ -19,13 +17,13 @@ import type { Bounds, Camera, GcodeSummary, ViewDir } from "./lib/types";
 // The per-frame projection is the JS mirror of preview.rs's view_basis +
 // project (same exact -90 basis stop; the Rust test
 // top_preset_is_the_python_formula_exactly pins that formula, as it pinned
-// the old client-side zoom mirror). A 2D overlay canvas paints only grid
-// labels; everything path-shaped is GPU lines, 1px wide like the canvas
-// strokes were. Colors ride in the payload header from preview.rs's COLOR_*
-// constants. The label color mirrors preview.rs's python-side TEXT_FAINT (#2F5F73).
+// the old client-side zoom mirror). A 2D overlay canvas paints grid labels
+// and the axis triad; everything path-shaped is GPU lines, 1px wide like the
+// canvas strokes were. Colors ride in the payload header from preview.rs's
+// COLOR_* constants. The label color mirrors preview.rs's python-side TEXT_FAINT (#2F5F73).
 const LABEL_COLOR = "#2F5F73";
-// preset views; the angles must match VIEW_TOP/VIEW_ISO in preview.rs
-const VIEW_TOP: ViewDir = { yaw_deg: 0.0, tilt_deg: -90.0 };
+// the default view; the angle must match VIEW_ISO in preview.rs. The top
+// view needs no preset: orbiting to tilt -90 lands on the pinned basis stop
 const VIEW_ISO: ViewDir = { yaw_deg: 45.0, tilt_deg: 35.264389682751755 };
 // mirrors preview.rs's old draw_grid rule: 50px step target snapped to
 // 1/2/5*10^n, grown again so no axis exceeds 500 lines (at extreme zoom the
@@ -87,7 +85,6 @@ export default function PreviewPage({ path: suppliedPath, embedded = false }: Pr
   const [colors, setColors] = useState<GLPalette | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [isoOn, setIsoOn] = useState(true);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const labelRef = useRef<HTMLCanvasElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -237,6 +234,51 @@ export default function PreviewPage({ path: suppliedPath, embedded = false }: Pr
           ctx.fillText(g.val.toFixed(0), p[0] + (g.left ? 4 : 2), p[1] + (g.left ? -2 : -12));
         }
       }
+      // axis triad anchored bottom-left like a CAD view compass: the same
+      // basis that projects the toolpath projects its directions, so it turns
+      // with the camera and an axis viewed end-on foreshortens to a dot.
+      // CAD convention X red / Y green / Z blue; these are view chrome, not
+      // toolpath palette, so they stay out of preview.rs's COLOR_* set.
+      const ARM = 22; // fixed css px: a compass, not a ruler — zoom leaves it alone
+      const tx0 = 34;
+      const ty0 = h - 30;
+      ctx.font = "bold 9px monospace";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.lineWidth = 1.5;
+      for (const [ax, ay, az, color, name] of [
+        [1, 0, 0, "#E05050", "X"],
+        [0, 1, 0, "#3FC55A", "Y"],
+        [0, 0, 1, "#4C8CF0", "Z"],
+      ] as const) {
+        const dx = basis[0] * ax + basis[1] * ay;
+        const dy = basis[2] * ax + basis[3] * ay + basis[4] * az;
+        const len = Math.hypot(dx, dy);
+        ctx.strokeStyle = color;
+        ctx.fillStyle = color;
+        if (len < 1e-4) {
+          ctx.beginPath();
+          ctx.arc(tx0, ty0, 1.5, 0, 7);
+          ctx.fill();
+          ctx.fillText(name, tx0 + 8, ty0 - 8);
+          continue;
+        }
+        const nx = dx / len;
+        const ny = dy / len;
+        const tipX = tx0 + nx * ARM;
+        const tipY = ty0 + ny * ARM;
+        ctx.beginPath();
+        ctx.moveTo(tx0, ty0);
+        ctx.lineTo(tipX - nx * 5, tipY - ny * 5);
+        ctx.stroke();
+        ctx.beginPath(); // arrowhead: tip plus two barbs
+        ctx.moveTo(tipX, tipY);
+        ctx.lineTo(tipX - nx * 6 - ny * 3, tipY - ny * 6 + nx * 3);
+        ctx.lineTo(tipX - nx * 6 + ny * 3, tipY - ny * 6 - nx * 3);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillText(name, tx0 + nx * (ARM + 8), ty0 + ny * (ARM + 8));
+      }
     }
 
     const now = performance.now();
@@ -324,7 +366,6 @@ export default function PreviewPage({ path: suppliedPath, embedded = false }: Pr
       L.bounds = null;
       L.grid = null;
       L.view = { ...VIEW_ISO };
-      setIsoOn(true);
       Promise.all([api.previewData(p), api.previewStats(p)])
         .then(async ([buf, sum]) => {
           if (L.loadSeq !== seq || L.path !== p) return;
@@ -442,7 +483,6 @@ export default function PreviewPage({ path: suppliedPath, embedded = false }: Pr
       const onUp = () => {
         window.removeEventListener("mousemove", onMove);
         window.removeEventListener("mouseup", onUp);
-        setIsoOn(L.view.yaw_deg === VIEW_ISO.yaw_deg && L.view.tilt_deg === VIEW_ISO.tilt_deg);
         requestFit(); // landed angle: refit like the old per-land behavior
       };
       window.addEventListener("mousemove", onMove);
@@ -507,22 +547,6 @@ export default function PreviewPage({ path: suppliedPath, embedded = false }: Pr
         <Button size="sm" variant="secondary" onClick={fit} className="scada-button scada-button-muted h-7 px-2.5 text-[10px]">
           <span className="preview-control-icon">⌖</span> Fit
         </Button>
-        <div className="flex items-center gap-2 rounded-md border border-cyan-100/10 bg-slate-950/30 px-2 py-1">
-          <Checkbox
-            id={embedded ? "embedded-iso" : "iso"}
-            checked={isoOn}
-            onCheckedChange={(c) => {
-              live.view = c === true ? { ...VIEW_ISO } : { ...VIEW_TOP };
-              setIsoOn(c === true);
-              requestFit();
-              schedulePaint();
-            }}
-            className="scada-checkbox"
-          />
-          <Label htmlFor={embedded ? "embedded-iso" : "iso"} className="text-[10px] font-medium text-slate-400">
-            Isometric
-          </Label>
-        </div>
         <span className="ml-auto hidden text-[9px] tracking-wider text-slate-600 sm:inline">L-DRAG PAN · M-DRAG ORBIT · WHEEL ZOOM</span>
       </div>
       <div className="min-h-0 flex-1 px-3 pb-3">

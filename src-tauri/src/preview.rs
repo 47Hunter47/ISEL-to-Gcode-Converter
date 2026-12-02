@@ -17,12 +17,13 @@
 use crate::gcode::{GcodeParsed, Mt};
 use serde::{Deserialize, Serialize};
 
-// Same palette as the python reference preview: cyan = cutting, mint = arc,
-// amber = rapid. Everything else recedes so the toolpath is the only loud
-// thing on screen. Hex strings so a reader can diff them against python.
+// Rapid red, cut cyan, arc orange. Cut keeps python's cyan; python's amber
+// rapid and mint arc were too close in tone to tell apart next to the cyan,
+// so those two moved to clearly separated hues. Everything else recedes so
+// the toolpath is the only loud thing on screen.
 pub const COLOR_CUT: &str = "#00C0E0";
-pub const COLOR_RAPID: &str = "#F0A020";
-pub const COLOR_ARC: &str = "#3FD0B0";
+pub const COLOR_RAPID: &str = "#E04040";
+pub const COLOR_ARC: &str = "#F08818";
 pub const COLOR_BG: &str = "#000E1A";
 pub const COLOR_GRID: &str = "#10374F";
 pub const COLOR_AXIS: &str = "#1C5A78";
@@ -219,10 +220,10 @@ mod tests {
         // skipped, exactly as canvas drew nothing for it; the cut group's two
         // real segments give 4 vertices
         assert_eq!(u32_at(&b, 4), 4, "two cut segments, no zero-length lines");
-        // header colors, in the documented order: rapid #F0A020 at offset 8
+        // header colors, in the documented order: rapid #E04040 at offset 8
         assert_eq!(
             (f32_at(&b, 8), f32_at(&b, 12), f32_at(&b, 16)),
-            (0xF0 as f32 / 255.0, 0xA0 as f32 / 255.0, 0x20 as f32 / 255.0)
+            (0xE0 as f32 / 255.0, 0x40 as f32 / 255.0, 0x40 as f32 / 255.0)
         );
         // bg #000E1A is the 4th color -> offset 8 + 3*12
         assert_eq!(

@@ -22,7 +22,7 @@ SolidWorks CAM post output) into standard G-code (NC) programs for CNC machines.
   needs no setting. The export must be absolute, mm programming: inch (G20), canned drilling
   cycles, cutter compensation (G41/G42), spindle CCW and inch/incremental options stop the
   conversion with an error that names the line and what to turn off in the post
-- **Toolpath preview** — top-down and isometric views with grid, pan, and zoom
+- **Toolpath preview** — 3D view that opens isometric with an X/Y/Z axis triad turning with the camera; orbit, pan, zoom, and a grid top view
 - **Estimated cycle time** shown after conversion
 - Single-file `.exe` — no installation required; renders with the Edge WebView2
   runtime that ships with Windows 11 (and arrives with Edge updates on Windows 10)
@@ -38,7 +38,7 @@ SolidWorks CAM post output) into standard G-code (NC) programs for CNC machines.
 4. Optionally enable **Use G2/G3 arc commands** if your controller supports arcs.
 5. **Corner Feed Reduction** is on by default: it slows the machine around sharp corners and halves the feed of the move that parks the tool above the hole just before a straight Z plunge. If your parts are mostly short zig-zag passes — every turn is a corner there, so the program takes noticeably longer — switch it off. Programs whose fine steps move X, Y and Z together (3D surface scanning, sculptured moulds) are detected on their own: the slowdowns then follow the real 3D path and also cover bends that appear only in Z, which costs extra time on scan-type parts — the same trade-off as corner slowing, and switch it off the same way. Everything else keeps exactly its previous behaviour. Every slowdown distance and ratio is an editable field on the **Variables** page, together with the **VEL → F divisor** (the number the ISEL feed value is divided by to print `F`; 16.6667 matches the ISIN machines, change it only if your controller reads `VEL` differently). A change there applies to the next conversion; values outside the usable range are corrected automatically.
 6. Click **Convert** and choose a save location (`.ngc`).
-7. Inspect the generated toolpath in the embedded **Toolpath Preview** panel before running the program. Use Fit, Isometric, pan, orbit and zoom to inspect it.
+7. Inspect the generated toolpath in the embedded **Toolpath Preview** panel before running the program. Use Fit, pan, orbit and zoom to inspect it.
 
 > ⚠ The estimated program time is an approximation and may differ from actual machine time depending on machine parameters.
 
