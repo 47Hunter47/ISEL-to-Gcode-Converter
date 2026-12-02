@@ -102,6 +102,32 @@ jobs:
       - if: steps.check.outputs.skip != 'true'
         run: cargo build --release --features custom-protocol
 
+      # Self-signed Authenticode: the exe carries a stable publisher identity and
+      # cannot be silently modified in transit. ISIN Heaters Ltd. certificate
+      # (pfx+password in the ISEL_SIGN_PFX_* secrets); self-signed means no AV
+      # trust by itself — isel-sign.cer goes into LocalMachine\Root on machines
+      # that run the exe. Fails the release if the secret is missing: an
+      # unsigned exe would ship silently and nobody would notice.
+      - name: Sign EXE (self-signed)
+        if: steps.check.outputs.skip != 'true'
+        env:
+          PFX_B64: ${{ secrets.ISEL_SIGN_PFX_BASE64 }}
+          PFX_PASS: ${{ secrets.ISEL_SIGN_PFX_PASSWORD }}
+        run: |
+          if (-not $env:PFX_B64) { Write-Error "ISEL_SIGN_PFX_BASE64 secret is not set"; exit 1 }
+          $pfx = Join-Path $env:RUNNER_TEMP 'isel-sign.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_B64))
+          $signtool = Get-Command signtool.exe -ErrorAction SilentlyContinue
+          if ($signtool) { $signtool = $signtool.Source } else {
+            $signtool = (Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' | Sort-Object FullName | Select-Object -Last 1).FullName
+          }
+          & $signtool sign /q /fd SHA256 /td SHA256 /tr http://timestamp.digicert.com /f $pfx /p $env:PFX_PASS 'target/release/ISEL_to_Gcode.exe'
+          if ($LASTEXITCODE -ne 0) { Write-Error "signtool sign failed ($LASTEXITCODE)"; exit 1 }
+          Remove-Item $pfx -Force
+          $sig = Get-AuthenticodeSignature 'target/release/ISEL_to_Gcode.exe'
+          if ($sig.SignerCertificate.Subject -ne 'CN=ISIN Heaters Ltd.') { Write-Error "unexpected signer: $($sig.SignerCertificate.Subject)"; exit 1 }
+          Write-Output "signed, signer thumbprint $($sig.SignerCertificate.Thumbprint)"
+
       - name: Upload EXE
         if: steps.check.outputs.skip != 'true'
         uses: actions/upload-artifact@v7
