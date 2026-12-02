@@ -12,23 +12,27 @@
   "app": {
     "windows": [
       {
-        "title": "ISEL \u2192 G-code Converter",
-        "width": 900,
-        "height": 620,
-        "minWidth": 760,
-        "minHeight": 560,
+        "title": "ISEL → G-code Converter",
+        "width": 1280,
+        "height": 800,
+        "minWidth": 980,
+        "minHeight": 680,
         "center": true,
         "resizable": true,
         "transparent": true,
         "decorations": false
       }
     ],
-    "security": { "csp": null }
+    "security": {
+      "csp": null
+    }
   },
   "bundle": {
     "active": false,
     "publisher": "ISIN Heaters Ltd.",
     "copyright": "© ISIN Heaters Ltd. All rights reserved.",
-    "icon": ["assets/icon.ico"]
+    "icon": [
+      "assets/icon.ico"
+    ]
   }
 }

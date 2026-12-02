@@ -79,8 +79,10 @@ interface Live {
   fpsShown: number;
 }
 
-export default function PreviewPage() {
-  const [path, setPath] = useState(pathFromUrl);
+interface PreviewPageProps { path?: string; embedded?: boolean; }
+
+export default function PreviewPage({ path: suppliedPath, embedded = false }: PreviewPageProps = {}) {
+  const [path, setPath] = useState(() => suppliedPath ?? pathFromUrl());
   const [stats, setStats] = useState<GcodeSummary | null>(null);
   const [colors, setColors] = useState<GLPalette | null>(null);
   const [loading, setLoading] = useState(true);
@@ -111,6 +113,10 @@ export default function PreviewPage() {
     fpsShown: 0,
   }).current;
   live.path = path;
+
+  useEffect(() => {
+    if (suppliedPath !== undefined) setPath(suppliedPath);
+  }, [suppliedPath]);
 
   const rebuildGrid = useCallback(() => {
     const L = live;
@@ -367,9 +373,10 @@ export default function PreviewPage() {
 
   // a reused preview window gets its new file through this event
   useEffect(() => {
+    if (embedded) return;
     const un = listen<{ path: string }>("load-path", (e) => setPath(e.payload.path));
     return () => void un.then((u) => u());
-  }, []);
+  }, [embedded]);
 
   // refit when the window resizes, like the old rect-change refit
   useEffect(() => {
@@ -475,49 +482,58 @@ export default function PreviewPage() {
   const lc = (c: keyof GLPalette) => (colors ? rgbCss(colors[c]) : "transparent");
 
   return (
-    <div className="flex h-full flex-col bg-isel-panel text-[13px] text-zinc-200 select-none">
-      <div className="flex items-center justify-between gap-4 px-4 pt-3">
-        <div className="flex items-center gap-4">
-          <span className="text-[12px] font-semibold tracking-widest text-zinc-300">PATH PREVIEW</span>
-          <span className="flex items-center gap-3 text-[11px] text-zinc-400">
+    <div className={"toolpath-preview-root flex h-full min-h-0 flex-col select-none " + (embedded ? "toolpath-preview-embedded" : "")}>
+      <div className="preview-toolbar flex shrink-0 flex-wrap items-center justify-between gap-2 px-3 py-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2">
+          <span className="preview-kicker">LIVE TOOLPATH</span>
+          <span className="flex items-center gap-3 text-[10px] text-slate-400">
             {legend(lc("cut"), "CUT")}
             {legend(lc("arc"), "ARC")}
             {legend(lc("rapid"), "RAPID")}
           </span>
         </div>
-        <span className="flex items-center gap-3 font-mono text-[11px] text-zinc-500">
-          {stats &&
-            `${nf.format(stats.counts.cut)} cut  ${nf.format(stats.counts.arc)} arc  ${nf.format(stats.counts.rapid)} rapid   W:${(b!.max_x - b!.min_x).toFixed(1)}  H:${(b!.max_y - b!.min_y).toFixed(1)} mm`}
-          <span ref={fpsRef} />
+        <span className="flex items-center gap-3 font-mono text-[9px] text-slate-500">
+          {stats && (
+            nf.format(stats.counts.cut) + " CUT · " +
+            nf.format(stats.counts.arc) + " ARC · " +
+            nf.format(stats.counts.rapid) + " RAPID  |  W:" +
+            (b!.max_x - b!.min_x).toFixed(1) + " H:" +
+            (b!.max_y - b!.min_y).toFixed(1) + " mm"
+          )}
+          <span ref={fpsRef} className="text-cyan-300" />
         </span>
       </div>
-      <div className="flex items-center gap-3 px-4 py-2">
-        <Button size="sm" variant="secondary" onClick={fit} className="border-white/[0.08] bg-white/[0.05] text-zinc-100 transition-all duration-150 hover:bg-white/[0.09]">
-          Fit
+      <div className="preview-controls flex shrink-0 items-center gap-2 px-3 pb-2">
+        <Button size="sm" variant="secondary" onClick={fit} className="scada-button scada-button-muted h-7 px-2.5 text-[10px]">
+          <span className="preview-control-icon">⌖</span> Fit
         </Button>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 rounded-md border border-cyan-100/10 bg-slate-950/30 px-2 py-1">
           <Checkbox
-            id="iso"
+            id={embedded ? "embedded-iso" : "iso"}
             checked={isoOn}
             onCheckedChange={(c) => {
-              live.view = c === true ? { ...VIEW_ISO } : { ...VIEW_TOP }; // preset; middle-drag can leave custom angles
+              live.view = c === true ? { ...VIEW_ISO } : { ...VIEW_TOP };
               setIsoOn(c === true);
               requestFit();
               schedulePaint();
             }}
+            className="scada-checkbox"
           />
-          <Label htmlFor="iso" className="font-normal">
+          <Label htmlFor={embedded ? "embedded-iso" : "iso"} className="text-[10px] font-medium text-slate-400">
             Isometric
           </Label>
         </div>
+        <span className="ml-auto hidden text-[9px] tracking-wider text-slate-600 sm:inline">L-DRAG PAN · M-DRAG ORBIT · WHEEL ZOOM</span>
       </div>
-      <div className="min-h-0 flex-1 px-4 pb-4">
-        <div ref={wrapRef} className="relative h-full w-full overflow-hidden rounded-xl border border-white/[0.08]">
+      <div className="min-h-0 flex-1 px-3 pb-3">
+        <div ref={wrapRef} className="toolpath-canvas-wrap relative h-full w-full overflow-hidden rounded-lg">
           <canvas ref={canvasRef} onMouseDown={onMouseDown} className="absolute inset-0 block h-full w-full cursor-crosshair" />
           <canvas ref={labelRef} className="pointer-events-none absolute inset-0 block h-full w-full" />
           {(loading || loadError) && (
-            <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-[#000E1A]">
-              <span className="text-[12px] text-zinc-400">{loadError ?? "Loading preview…"}</span>
+            <div className="preview-loading pointer-events-none absolute inset-0 flex items-center justify-center">
+              <span className="rounded-md border border-cyan-200/10 bg-slate-950/75 px-4 py-2 text-[11px] text-cyan-100/75">
+                {loadError ?? "Loading toolpath data…"}
+              </span>
             </div>
           )}
         </div>

@@ -7,14 +7,15 @@ import { Progress } from "@/components/ui/progress";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
 import { Input } from "@/components/ui/input";
-import { Separator } from "@/components/ui/separator";
-import { FileCog, Info, Loader2, Variable } from "lucide-react";
+import {
+  Activity, ArrowRight, Box, CheckCircle2, Cpu, FileCog, FolderOpen, Gauge, Info,
+  Loader2, Radio, Settings2, ShieldCheck, Sparkles, Variable, Workflow, Zap,
+} from "lucide-react";
 import Titlebar from "./Titlebar";
+import PreviewPage from "./PreviewPage";
 import { api } from "./lib/api";
 import type { CornerParams, DoneMsg, FailedMsg, LogMsg, ProgressMsg } from "./lib/types";
 
-// Log/status strings below are kept byte-identical to the egui app's python
-// port (spacing included); the reference program's wording is the contract.
 const SEP = "--------------------------------------------------";
 const initialLog = [
   "ISEL to G-code Converter Ready",
@@ -27,7 +28,6 @@ interface DialogMsg {
   body: string;
 }
 
-// python's file_stem for the default save name
 const stem = (path: string) => {
   const name = path.replace(/\\/g, "/").split("/").pop() ?? "";
   return name.replace(/\.[^.]*$/, "");
@@ -35,7 +35,6 @@ const stem = (path: string) => {
 
 const modeLabel = (arcs: boolean) => (arcs ? "G2/G3 arc commands" : "G1 linearised");
 
-// scalar knobs of the corner editor; the profile table is rendered separately
 const CORNER_FIELDS = [
   { key: "windowMm", label: "Direction window (mm)" },
   { key: "minTurnDeg", label: "Min turn angle (°)" },
@@ -45,8 +44,6 @@ const CORNER_FIELDS = [
   { key: "arcFullRadiusMm", label: "Full-feed arc radius (mm)" },
 ] as const;
 
-// sidebar nav: the converter is the app; "about" gives the fluent nav pattern
-// real content instead of a fake second page
 const NAV = [
   { id: "converter", label: "Converter", icon: FileCog },
   { id: "variables", label: "Variables", icon: Variable },
@@ -59,42 +56,33 @@ export default function App() {
   const [input, setInput] = useState("");
   const [useArc, setUseArc] = useState(false);
   const [corner, setCorner] = useState(true);
-  // edited corner policy; seeded from Rust so the defaults are never duplicated
   const [cornerParams, setCornerParams] = useState<CornerParams | null>(null);
-  // editable Variables-page value, also seeded from Rust (getVelRatioDefault)
   const [velRatio, setVelRatio] = useState<number | null>(null);
   const [log, setLog] = useState<string[]>(initialLog);
   const [progress, setProgress] = useState(0);
   const [status, setStatus] = useState("Ready");
   const [converting, setConverting] = useState(false);
-  // true from the first instant convert() is entered, so Browse, the settings
-  // and drag/drop are locked during input validation too, not only after it
   const [starting, setStarting] = useState(false);
   const [waitingDialog, setWaitingDialog] = useState(false);
-  // Parsing a long program for the preview takes seconds; the buttons and the
-  // status line must say so instead of looking frozen.
-  const [previewing, setPreviewing] = useState(false);
   const [lastOutput, setLastOutput] = useState<string | null>(null);
   const [msg, setMsg] = useState<DialogMsg | null>(null);
   const [dropping, setDropping] = useState(false);
   const [version, setVersion] = useState("");
   const [page, setPage] = useState<Page>("converter");
+  const [toolpathVisible, setToolpathVisible] = useState(true);
 
-  const busy = starting || converting || waitingDialog || previewing;
-  // mirrors for the async callbacks (state inside closures goes stale)
+  const busy = starting || converting || waitingDialog;
   const vals = useRef({ input, useArc, corner, cornerParams, velRatio });
   vals.current = { input, useArc, corner, cornerParams, velRatio };
-  const busyRef = useRef(false); // drag/drop lives outside React state flow
+  const busyRef = useRef(false);
   busyRef.current = busy;
-  const startingRef = useRef(false); // re-entry guard for convert()
+  const startingRef = useRef(false);
   const unlistens = useRef<UnlistenFn[]>([]);
   const logBox = useRef<HTMLDivElement>(null);
 
   const pushLog = (line: string) => setLog((l) => [...l, line]);
 
   const parseNum = (text: string): number | null => {
-    // Number("") is 0 and Number(" ") is 0: an emptied field must keep its last
-    // number, not silently become zero
     if (text.trim() === "") return null;
     const n = Number(text);
     return Number.isFinite(n) ? n : null;
@@ -102,8 +90,6 @@ export default function App() {
 
   const setCornerScalar = (key: Exclude<keyof CornerParams, "profile">, text: string) => {
     const n = parseNum(text);
-    // ignore the NaN of a half-typed/emptied field; the converter clamps range
-    // anyway, so keeping the last number beats inventing one here
     if (n !== null) setCornerParams((p) => p && { ...p, [key]: n });
   };
 
@@ -130,7 +116,7 @@ export default function App() {
         pushLog(`File selected: ${p}`);
       }
     } catch (e) {
-      setMsg({ title: "Error", body: String(e) }); // rejection is a failure; cancel returns null
+      setMsg({ title: "Error", body: String(e) });
     } finally {
       setWaitingDialog(false);
       setStatus("Ready");
@@ -142,17 +128,13 @@ export default function App() {
     unlistens.current = [];
   };
 
-  // bare-browser peek (no tauri host): skip the window IPC, keep the UI alive
   const isTauri = "__TAURI_INTERNALS__" in window;
 
   const convert = async () => {
-    if (startingRef.current) return; // Enter already fired while an earlier start awaited
+    if (startingRef.current) return;
     startingRef.current = true;
     setStarting(true);
     try {
-      // immutable snapshot of what THIS conversion runs with; completion text
-      // must describe it, not whatever the (disabled but re-renderable) UI says
-      // later
       const v = vals.current;
       try {
         await api.checkInput(v.input);
@@ -160,21 +142,22 @@ export default function App() {
         setMsg({ title: "Error", body: String(e) });
         return;
       }
+
       setWaitingDialog(true);
       setStatus("Waiting for the file dialog...");
       let out: string | null = null;
       try {
         out = await api.saveFile(`${stem(v.input)}.ngc`);
       } catch (e) {
-        setMsg({ title: "Error", body: String(e) }); // rejection is a failure; cancel returns null
+        setMsg({ title: "Error", body: String(e) });
       } finally {
         setWaitingDialog(false);
       }
       if (!out) {
-        setStatus("Ready"); // cancelled or dialog failed: nothing was started, nothing to undo
+        setStatus("Ready");
         return;
       }
-      // begin_convert's header lines, same strings as the egui port
+
       setLog([
         "Starting conversion...",
         `Input:   ${v.input}`,
@@ -187,14 +170,11 @@ export default function App() {
       setProgress(0);
       setConverting(true);
 
-      // Register before starting and adopt each unlisten immediately, so any
-      // failure halfway still leaves every registered listener reachable for
-      // cleanup() (a Promise.all that rejects halfway drops the resolved ones).
       try {
         unlistens.current.push(await listen<LogMsg>("convert-log", (e) => pushLog(e.payload.line)));
         unlistens.current.push(
           await listen<ProgressMsg>("convert-progress", (e) => {
-            setProgress(e.payload.percent / 100); // progress updates the status label only (python parity)
+            setProgress(e.payload.percent / 100);
             setStatus(e.payload.text);
           }),
         );
@@ -204,18 +184,19 @@ export default function App() {
             const s = Math.floor((e.payload.minutes - m) * 60);
             setConverting(false);
             setLastOutput(e.payload.output);
+            setToolpathVisible(true);
             setProgress(1);
             setStatus("Conversion complete!");
             setLog((l) => [
               ...l,
               SEP,
-              `\u2713 Conversion completed  (${modeLabel(v.useArc)})`,
-              `\u23F1 Estimated program time: ${m} min ${s} sec`,
-              "\u26A0 Program time may change according to machine parameters",
+              `✓ Conversion completed  (${modeLabel(v.useArc)})`,
+              `⏱ Estimated program time: ${m} min ${s} sec`,
+              "⚠ Program time may change according to machine parameters",
             ]);
             setMsg({
               title: "Completed",
-              body: `Conversion finished!\nMode: ${modeLabel(v.useArc)}\n\nEstimated time: ${m} min ${s} sec`,
+              body: `Conversion finished!\\nMode: ${modeLabel(v.useArc)}\\n\\nEstimated time: ${m} min ${s} sec`,
             });
             cleanup();
           }),
@@ -224,7 +205,7 @@ export default function App() {
           await listen<FailedMsg>("convert-failed", (e) => {
             setConverting(false);
             setStatus("Error occurred");
-            pushLog(`\u2717 Error: ${e.payload.error}`);
+            pushLog(`✗ Error: ${e.payload.error}`);
             setMsg({ title: "Error", body: e.payload.error });
             cleanup();
           }),
@@ -232,7 +213,7 @@ export default function App() {
       } catch (e) {
         setConverting(false);
         setStatus("Error occurred");
-        pushLog(`\u2717 Error: ${e}`);
+        pushLog(`✗ Error: ${e}`);
         setMsg({ title: "Error", body: String(e) });
         cleanup();
         return;
@@ -243,7 +224,7 @@ export default function App() {
       } catch (e) {
         setConverting(false);
         setStatus("Error occurred");
-        pushLog(`\u2717 Error: ${e}`);
+        pushLog(`✗ Error: ${e}`);
         setMsg({ title: "Error", body: String(e) });
         cleanup();
       }
@@ -253,27 +234,13 @@ export default function App() {
     }
   };
 
-  const preview = async () => {
-    if (!lastOutput || previewing) return;
-    const prev = status; // e.g. "Conversion complete!" survives the round trip
-    setPreviewing(true);
-    setStatus("Loading preview\u2026");
-    try {
-      // a vanished output file is a silent no-op (decided Rust side)
-      const m = await api.openPreview(lastOutput);
-      if (m) setMsg({ title: "Preview", body: m });
-    } catch (e) {
-      setMsg({ title: "Preview Error", body: String(e) });
-    } finally {
-      setPreviewing(false);
-      setStatus(prev);
-    }
+  const showToolpath = () => {
+    if (lastOutput) setToolpathVisible(true);
   };
 
   useEffect(() => {
-    if (!isTauri) return; // bare-browser peek: no IPC host to talk to
+    if (!isTauri) return;
     api.getVersion().then(setVersion).catch(() => setVersion("?"));
-    // seed the Variables editors; if the defaults cannot be fetched they stay hidden
     api.getCornerDefaults().then(setCornerParams).catch(() => {});
     api.getVelRatioDefault().then(setVelRatio).catch(() => {});
     api.getPrefill().then((p) => {
@@ -282,12 +249,10 @@ export default function App() {
         pushLog(`File selected: ${p}`);
       }
     });
-    // drag & drop replaces egui's dropped_files; checkInput verifies it is a
-    // real file (the web layer has no stat of its own)
     let un: UnlistenFn | undefined;
     getCurrentWebview()
       .onDragDropEvent((e) => {
-        if (busyRef.current) return; // a conversion is running: the settings snapshot must not move
+        if (busyRef.current) return;
         const p = e.payload;
         if (p.type === "enter" || p.type === "over") setDropping(true);
         else if (p.type === "leave") setDropping(false);
@@ -313,14 +278,11 @@ export default function App() {
 
   useEffect(() => {
     const box = logBox.current;
-    if (box) box.scrollTop = box.scrollHeight; // stick to the bottom like the old ScrollArea
+    if (box) box.scrollTop = box.scrollHeight;
   }, [log]);
 
-  // no deps on purpose: the handler rebinds each render so it always sees
-  // current busy/dialog state
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      // Enter belongs to focused controls, not the global convert shortcut.
       const target = e.target instanceof HTMLElement ? e.target : null;
       const editing = !!target?.closest(
         'input, textarea, select, button, [role="button"], [contenteditable="true"]',
@@ -347,249 +309,442 @@ export default function App() {
       ? "text-isel-err"
       : status === "Conversion complete!"
         ? "text-isel-ok"
-        : "text-zinc-300";
+        : "text-slate-300";
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden rounded-lg border border-white/[0.08] text-[13px] text-zinc-200">
+    <div className={"app-shell flex h-screen flex-col overflow-hidden text-[13px] text-slate-200 " + (dropping ? "drop-active" : "")}>
       <Titlebar version={version} />
 
       <div className="flex min-h-0 flex-1">
-        {/* sidebar sits straight on the mica; lighter than the content surface */}
-        <nav className="flex w-[220px] shrink-0 flex-col gap-1 bg-white/[0.02] p-3 select-none">
-          {NAV.map((item) => {
-            const active = page === item.id;
-            const Icon = item.icon;
-            return (
-              <button
-                key={item.id}
-                onClick={() => setPage(item.id)}
-                className={`relative flex items-center gap-2 rounded-md px-3 py-2 text-left transition-colors duration-150 ${
-                  active ? "bg-white/[0.08] text-white" : "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200"
-                }`}
-              >
-                {active && (
-                  <span className="absolute left-0 top-1/2 h-4 w-[3px] -translate-y-1/2 rounded-full bg-fluent-accent" />
-                )}
-                <Icon size={15} strokeWidth={1.5} />
-                {item.label}
-              </button>
-            );
-          })}
+        <nav className="side-rail flex w-[184px] shrink-0 flex-col px-3 py-4 select-none">
+          <div className="rail-kicker">WORKSPACE</div>
+          <div className="flex flex-col gap-1.5">
+            {NAV.map((item) => {
+              const active = page === item.id;
+              const Icon = item.icon;
+              return (
+                <button
+                  key={item.id}
+                  onClick={() => setPage(item.id)}
+                  className={"nav-link flex items-center gap-3 rounded-lg px-3 py-3 text-left transition-all " + (active ? "nav-link-active" : "")}
+                >
+                  <Icon size={17} strokeWidth={1.7} />
+                  <span>{item.label}</span>
+                  {active && <span className="nav-active-mark" />}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="mt-auto space-y-3">
+            <div className="rail-kicker">SYSTEM LINK</div>
+            <div className="connection-card">
+              <div className="flex items-center gap-2">
+                <span className="status-led" />
+                <span className="text-[10px] font-semibold tracking-[0.16em] text-cyan-100">LOCAL ENGINE</span>
+              </div>
+              <div className="mt-2 flex items-center justify-between">
+                <span className="text-[11px] text-slate-500">Runtime</span>
+                <span className="font-mono text-[11px] text-emerald-300">{busy ? "BUSY" : "READY"}</span>
+              </div>
+              <div className="connection-rule mt-3" />
+              <div className="mt-2 flex items-center justify-between text-[10px] text-slate-600">
+                <span>DESKTOP MODE</span>
+                <span>v{version}</span>
+              </div>
+            </div>
+            <div className="px-2 text-[10px] leading-4 text-slate-600">
+              PRECISION · CONTROL
+              <br />
+              PERFORMANCE
+            </div>
+          </div>
         </nav>
 
-        <main className="flex min-w-0 flex-1 flex-col rounded-tl-lg bg-isel-panel/85 px-5 py-4">
-          <div className="flex items-center justify-between gap-3">
-            <h1 className="text-[20px] font-semibold text-white">{NAV.find((n) => n.id === page)?.label}</h1>
+        <main className="workspace-main flex min-w-0 flex-1 flex-col overflow-y-auto px-4 py-4 md:px-5">
+          <div className="workspace-header mb-4 flex shrink-0 items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="eyebrow flex items-center gap-2">
+                <span className="eyebrow-line" />
+                ISIN / CNC SOFTWARE
+                <span className="eyebrow-divider">/</span>
+                {page === "converter" ? "CONVERSION DECK" : page === "variables" ? "MOTION PARAMETERS" : "SYSTEM INFORMATION"}
+              </div>
+              <h1 className="mt-1 text-[22px] font-semibold tracking-tight text-white">
+                {NAV.find((n) => n.id === page)?.label}
+              </h1>
+              <p className="mt-0.5 text-[11px] text-slate-500">Precision. Control. Performance.</p>
+            </div>
             {page === "converter" && (
-              <div className="flex gap-2">
-                <Button variant="secondary" disabled={busy} onClick={browse} className="w-28">
-                  Browse
+              <div className="flex shrink-0 items-center gap-2">
+                <Button variant="secondary" disabled={busy} onClick={browse} className="scada-button scada-button-muted h-9 px-3">
+                  <FolderOpen size={15} />
+                  <span className="hidden sm:inline">Browse</span>
                 </Button>
-                <Button disabled={busy} onClick={convert} className="w-28 font-semibold">
-                  {converting ? "Converting..." : "Convert"}
+                <Button disabled={busy} onClick={convert} className="scada-button scada-button-primary h-9 px-4 font-semibold">
+                  {busy ? <Loader2 size={15} className="animate-spin" /> : <Zap size={15} />}
+                  {converting ? "Converting..." : starting ? "Starting..." : "Convert"}
                 </Button>
                 <Button
                   variant="secondary"
                   disabled={!lastOutput || busy}
-                  onClick={preview}
-                  className="w-28 font-semibold text-[#6ccb5f] hover:bg-[rgba(108,203,95,0.16)]"
+                  onClick={() => setToolpathVisible((visible) => !visible)}
+                  className="scada-button scada-button-outline h-9 px-3"
                 >
-                  {previewing ? "Loading..." : "Preview"}
+                  <Box size={15} />
+                  <span className="hidden sm:inline">{toolpathVisible ? "Hide Preview" : "Show Preview"}</span>
                 </Button>
               </div>
             )}
           </div>
 
           {page === "variables" ? (
-            <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto pt-4">
+            <div className="grid min-h-0 flex-1 content-start grid-cols-1 gap-3 overflow-y-auto xl:grid-cols-2">
               {cornerParams && (
-                <section className="fluent-card select-text">
-                  <Label className="text-[11px] tracking-widest text-zinc-500">CORNER FEED PARAMETERS</Label>
-                  <div className="mt-1 text-[12px] text-zinc-400">
-                    Used when Corner Feed Reduction is on (Converter page); applied to the next conversion. The converter clamps every value to a usable range.
+                <section className="tech-panel select-text">
+                  <div className="panel-heading">
+                    <div className="flex items-center gap-2">
+                      <Settings2 size={16} className="text-cyan-300" />
+                      <span className="panel-title">CORNER FEED PARAMETERS</span>
+                    </div>
+                    <span className="panel-tag">G1 / ADAPTIVE</span>
                   </div>
-                  <div className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2">
-                    {CORNER_FIELDS.map((f) => (
-                      <label key={f.key} className="block">
-                        <span className="text-[12px] text-zinc-400">{f.label}</span>
-                        <Input
-                          type="number"
-                          step="any"
-                          className="mt-1 bg-[#1f1f1f] font-mono text-[12px] text-zinc-100"
-                          value={cornerParams[f.key]}
-                          onChange={(e) => setCornerScalar(f.key, e.target.value)}
-                        />
-                      </label>
-                    ))}
-                  </div>
-                  <div className="mt-4">
-                    <span className="text-[12px] text-zinc-400">
-                      Feed profile — turn angle (°) &rarr; feed factor, linear between rows
-                    </span>
-                    <div className="mt-1 grid grid-cols-3 gap-x-4 gap-y-1">
-                      {cornerParams.profile.map((row, i) => (
-                        <div key={i} className="flex items-center gap-1">
+                  <div className="p-4">
+                    <p className="mb-4 text-[11px] leading-5 text-slate-400">
+                      Used when Corner Feed Reduction is enabled on the Converter page. Changes apply to the next conversion; values are clamped to a usable range by the converter.
+                    </p>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      {CORNER_FIELDS.map((f) => (
+                        <label key={f.key} className="block">
+                          <span className="field-label">{f.label}</span>
                           <Input
                             type="number"
                             step="any"
-                            className="w-20 bg-[#1f1f1f] font-mono text-[12px] text-zinc-100"
-                            value={row[0]}
-                            onChange={(e) => setProfileRow(i, 0, e.target.value)}
+                            className="tech-input mt-1.5 font-mono text-[12px]"
+                            value={cornerParams[f.key]}
+                            onChange={(e) => setCornerScalar(f.key, e.target.value)}
                           />
-                          <Input
-                            type="number"
-                            step="any"
-                            className="w-20 bg-[#1f1f1f] font-mono text-[12px] text-zinc-100"
-                            value={row[1]}
-                            onChange={(e) => setProfileRow(i, 1, e.target.value)}
-                          />
-                        </div>
+                        </label>
                       ))}
+                    </div>
+                    <div className="mt-5">
+                      <div className="mb-2 flex items-center justify-between gap-2">
+                        <span className="field-label">FEED PROFILE</span>
+                        <span className="text-[10px] text-slate-600">TURN ANGLE → FEED FACTOR</span>
+                      </div>
+                      <div className="grid grid-cols-3 gap-2">
+                        <span className="table-mini-head">ANGLE (°)</span>
+                        <span className="table-mini-head">FACTOR</span>
+                        <span className="table-mini-head">ROW</span>
+                        {cornerParams.profile.map((row, i) => (
+                          <div key={i} className="contents">
+                            <Input
+                              type="number"
+                              step="any"
+                              aria-label={"Turn angle row " + (i + 1)}
+                              className="tech-input font-mono text-[12px]"
+                              value={row[0]}
+                              onChange={(e) => setProfileRow(i, 0, e.target.value)}
+                            />
+                            <Input
+                              type="number"
+                              step="any"
+                              aria-label={"Feed factor row " + (i + 1)}
+                              className="tech-input font-mono text-[12px]"
+                              value={row[1]}
+                              onChange={(e) => setProfileRow(i, 1, e.target.value)}
+                            />
+                            <span className="flex items-center px-2 font-mono text-[11px] text-slate-600">{String(i + 1).padStart(2, "0")}</span>
+                          </div>
+                        ))}
+                      </div>
                     </div>
                   </div>
                 </section>
               )}
               {velRatio !== null && (
-                <section className="fluent-card select-text">
-                  <Label className="text-[11px] tracking-widest text-zinc-500">VELOCITY CONVERSION</Label>
-                  <div className="mt-1 text-[12px] text-zinc-400">
-                    ISEL VEL values are divided by this number to get the printed F (mm/min). 16.6667 matches the ISIN machine (VEL 25005 &rarr; F1500); change only if your controller reads VEL differently. Applied to the next conversion.
+                <section className="tech-panel select-text">
+                  <div className="panel-heading">
+                    <div className="flex items-center gap-2">
+                      <Gauge size={16} className="text-cyan-300" />
+                      <span className="panel-title">VELOCITY CONVERSION</span>
+                    </div>
+                    <span className="panel-tag">ISEL → G-CODE</span>
                   </div>
-                  <label className="mt-3 block w-48">
-                    <span className="text-[12px] text-zinc-400">VEL &rarr; F divisor</span>
-                    <Input
-                      type="number"
-                      step="any"
-                      className="mt-1 bg-[#1f1f1f] font-mono text-[12px] text-zinc-100"
-                      value={velRatio}
-                      onChange={(e) => {
-                        const n = parseNum(e.target.value);
-                        if (n !== null) setVelRatio(n);
-                      }}
-                    />
-                  </label>
+                  <div className="p-4">
+                    <p className="mb-4 text-[11px] leading-5 text-slate-400">
+                      ISEL VEL values are divided by this number to produce the G-code F value in mm/min. 16.6667 matches the ISIN machine (VEL 25005 → F1500). Change only when your controller uses a different ratio.
+                    </p>
+                    <label className="block max-w-[240px]">
+                      <span className="field-label">VEL → F DIVISOR</span>
+                      <Input
+                        type="number"
+                        step="any"
+                        className="tech-input mt-1.5 font-mono text-[13px]"
+                        value={velRatio}
+                        onChange={(e) => {
+                          const n = parseNum(e.target.value);
+                          if (n !== null) setVelRatio(n);
+                        }}
+                      />
+                    </label>
+                    <div className="parameter-note mt-5 flex items-start gap-2">
+                      <ShieldCheck size={15} className="mt-0.5 shrink-0 text-emerald-300" />
+                      <span>Applied to the next conversion. The built-in default remains owned by the Rust conversion engine.</span>
+                    </div>
+                  </div>
                 </section>
               )}
             </div>
           ) : page === "about" ? (
-            <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto pt-4">
-              <section className="fluent-card select-text">
-                <div>ISEL &rarr; G-code Converter v{version}</div>
-                <div className="mt-2">Developed by ISIN Heaters Ltd.</div>
-                <div className="mt-2 text-zinc-400">Converts ISEL/CAM and Fanuc-format programs to G-code for CNC milling machines.</div>
-                <div className="mt-2 font-mono text-[12px] text-zinc-300">
-                  CLI: ISEL_to_Gcode.exe convert in.isel out.ngc [--arcs] [--corners]
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              <section className="tech-panel max-w-3xl select-text">
+                <div className="panel-heading">
+                  <div className="flex items-center gap-2">
+                    <Sparkles size={16} className="text-cyan-300" />
+                    <span className="panel-title">SYSTEM OVERVIEW</span>
+                  </div>
+                  <span className="panel-tag">DESKTOP APPLICATION</span>
+                </div>
+                <div className="p-5">
+                  <div className="flex items-start gap-4">
+                    <div className="about-emblem"><Workflow size={28} /></div>
+                    <div>
+                      <h2 className="text-lg font-semibold text-white">ISEL to G-code Converter</h2>
+                      <p className="mt-1 text-xs text-slate-400">Version {version || "—"} · Developed by ISIN Heaters Ltd.</p>
+                      <p className="mt-4 max-w-2xl text-[12px] leading-6 text-slate-400">
+                        Converts ISEL/CAM and Fanuc-format programs to G-code for CNC milling machines. Includes configurable corner feed reduction, G1 linearisation, optional G2/G3 output and a high-performance toolpath preview.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="mt-5 rounded-lg border border-cyan-300/10 bg-cyan-300/[0.035] p-3">
+                    <div className="field-label">COMMAND LINE INTERFACE</div>
+                    <code className="mt-2 block overflow-x-auto font-mono text-[11px] text-cyan-100">ISEL_to_Gcode.exe convert in.isel out.ngc [--arcs] [--corners]</code>
+                  </div>
                 </div>
               </section>
             </div>
           ) : (
-            <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto pt-4">
-              <section className="fluent-card shrink-0">
-                <Label className="text-[11px] tracking-widest text-zinc-500">ISEL FILE</Label>
-                <Input
-                  value={input}
-                  onChange={(e) => setInput(e.target.value)}
-                  disabled={busy}
-                  spellCheck={false}
-                  className="mt-1 bg-[#1f1f1f] font-mono text-[12px] text-zinc-100 placeholder:text-zinc-600"
-                  placeholder="Drop an ISEL file here or click Browse"
-                />
-              </section>
+            <div className="dashboard-layout flex min-h-0 flex-1 flex-col gap-3">
+              <div className="dashboard-grid grid min-h-0 flex-1 gap-3 md:grid-cols-[minmax(280px,0.78fr)_minmax(0,1.55fr)]">
+                <div className="flex min-h-0 flex-col gap-3">
+                  <section className="tech-panel shrink-0">
+                    <div className="panel-heading">
+                      <div className="flex items-center gap-2">
+                        <FolderOpen size={16} className="text-cyan-300" />
+                        <span className="panel-title">INPUT SOURCE</span>
+                      </div>
+                      <span className="panel-tag">AUTO DETECT</span>
+                    </div>
+                    <div className="p-3.5">
+                      <label className="field-label" htmlFor="source-file">ISEL / CAM / FANUC FILE</label>
+                      <div className="mt-2 flex items-center gap-2">
+                        <Input
+                          id="source-file"
+                          value={input}
+                          onChange={(e) => setInput(e.target.value)}
+                          disabled={busy}
+                          spellCheck={false}
+                          className="tech-input min-w-0 flex-1 font-mono text-[11px]"
+                          placeholder="Drop a source file or browse..."
+                        />
+                        <Button
+                          variant="secondary"
+                          size="icon"
+                          disabled={busy}
+                          onClick={browse}
+                          aria-label="Browse for input file"
+                          className="scada-icon-button size-9"
+                        >
+                          <FolderOpen size={16} />
+                        </Button>
+                      </div>
+                      <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-[10px] text-slate-600">SUPPORTED: .ISEL · .NCP · .NC</span>
+                        <span className="inline-flex items-center gap-1.5 text-[10px] font-medium tracking-wider text-cyan-200">
+                          <span className="status-led status-led-blue" />
+                          {input ? (input.split(".").pop()?.toUpperCase() || "FILE") + " SOURCE" : "AWAITING FILE"}
+                        </span>
+                      </div>
+                    </div>
+                  </section>
 
-              <div className="flex shrink-0 gap-3">
-                <section className="fluent-card flex-1 space-y-2">
-                  {/* fluent selectable rows: checked = accent pill/tint so the
-                      toggle state reads at a glance, not just the 16px box */}
-                  <label
-                    className={`flex items-center gap-2 rounded-md border px-3 py-2 transition-colors duration-150 ${
-                      busy ? "cursor-default" : "cursor-pointer"
-                    } ${
-                      useArc
-                        ? "border-fluent-accent/60 bg-fluent-accent/10 text-white"
-                        : "border-white/[0.07] hover:bg-white/[0.04]"
-                    }`}
-                  >
-                    <Checkbox
-                      id="arcs"
-                      checked={useArc}
-                      disabled={busy}
-                      onCheckedChange={(c) => setUseArc(c === true)}
-                    />
-                    <span className="font-normal">
-                      Use G2/G3 arc commands&nbsp;&nbsp;(smaller file, requires arc-capable controller)
-                    </span>
-                  </label>
-                  <label
-                    className={`flex items-center gap-2 rounded-md border px-3 py-2 transition-colors duration-150 ${
-                      busy ? "cursor-default" : "cursor-pointer"
-                    } ${
-                      corner
-                        ? "border-fluent-accent/60 bg-fluent-accent/10 text-white"
-                        : "border-white/[0.07] hover:bg-white/[0.04]"
-                    }`}
-                  >
-                    <Checkbox
-                      id="corners"
-                      checked={corner}
-                      disabled={busy}
-                      onCheckedChange={(c) => setCorner(c === true)}
-                    />
-                    <span className="font-normal">
-                      Corner Feed Reduction&nbsp;&nbsp;(slower feed around sharp G1 corners)
-                      {useArc && <span className="text-zinc-500"> · NOT applied in G2/G3 arc mode</span>}
-                    </span>
-                  </label>
-                </section>
+                  <section className="tech-panel shrink-0">
+                    <div className="panel-heading">
+                      <div className="flex items-center gap-2">
+                        <Zap size={16} className="text-cyan-300" />
+                        <span className="panel-title">MOTION OUTPUT</span>
+                      </div>
+                      <span className="panel-tag">CONVERSION OPTIONS</span>
+                    </div>
+                    <div className="space-y-2 p-3">
+                      <label className={"option-row " + (useArc ? "option-row-active" : "") + (busy ? " option-row-disabled" : "")}>
+                        <span className="option-icon"><Workflow size={16} /></span>
+                        <span className="option-copy">
+                          <span className="option-title">G2 / G3 ARC COMMANDS</span>
+                          <span className="option-description">True arc output · smaller NC files · requires arc-capable controller</span>
+                        </span>
+                        <Checkbox
+                          id="arcs"
+                          checked={useArc}
+                          disabled={busy}
+                          onCheckedChange={(c) => setUseArc(c === true)}
+                          className="scada-checkbox"
+                        />
+                      </label>
+                      <label className={"option-row " + (corner ? "option-row-active" : "") + (busy ? " option-row-disabled" : "")}>
+                        <span className="option-icon"><Activity size={16} /></span>
+                        <span className="option-copy">
+                          <span className="option-title">CORNER FEED REDUCTION</span>
+                          <span className="option-description">Adaptive feed reduction at sharp G1 turns · geometry unchanged</span>
+                          {useArc && <span className="mt-1 block text-[10px] text-amber-300/80">Not applied in G2/G3 arc mode</span>}
+                        </span>
+                        <Checkbox
+                          id="corners"
+                          checked={corner}
+                          disabled={busy}
+                          onCheckedChange={(c) => setCorner(c === true)}
+                          className="scada-checkbox"
+                        />
+                      </label>
+                    </div>
+                    <div className="border-t border-cyan-100/[0.07] px-3 py-2">
+                      <button className="text-[10px] font-semibold tracking-wider text-cyan-300 transition hover:text-cyan-100" onClick={() => setPage("variables")}>
+                        EDIT CONVERSION PARAMETERS <ArrowRight size={12} className="ml-1 inline" />
+                      </button>
+                    </div>
+                  </section>
 
-                <section className="fluent-card flex-1">
-                  <div className="flex items-center gap-2">
-                    {busy && <Loader2 size={14} className="animate-spin text-fluent-accent" />}
-                    <span className={statusColor}>{status}</span>
+                  <section className="tech-panel min-h-0 flex-1">
+                    <div className="panel-heading">
+                      <div className="flex items-center gap-2">
+                        <Radio size={15} className="text-cyan-300" />
+                        <span className="panel-title">ENGINE STATUS</span>
+                      </div>
+                      <span className={"panel-tag " + (status === "Error occurred" ? "panel-tag-error" : status === "Conversion complete!" ? "panel-tag-success" : "")}>
+                        {busy ? "RUNNING" : status === "Conversion complete!" ? "COMPLETE" : status === "Error occurred" ? "FAULT" : "STANDBY"}
+                      </span>
+                    </div>
+                    <div className="flex h-full flex-col justify-center p-3.5">
+                      <div className="flex items-center gap-2">
+                        <span className="status-led" />
+                        <span className={"text-[12px] font-medium " + statusColor}>{status}</span>
+                      </div>
+                      <div className="mt-3 flex items-end justify-between">
+                        <span className="field-label">CONVERSION PROGRESS</span>
+                        <span className="font-mono text-[12px] text-cyan-100">{Math.round(progress * 100)}%</span>
+                      </div>
+                      <Progress
+                        value={Math.round(progress * 100)}
+                        className="scada-progress mt-2 [&_[data-slot=progress-track]]:bg-slate-900 [&_[data-slot=progress-indicator]]:bg-cyan-400"
+                      />
+                      <div className="mt-3 flex items-center justify-between text-[9px] tracking-wider text-slate-600">
+                        <span>LOCAL RUST PROCESSING</span>
+                        <span>{busy ? "IN PROGRESS" : "READY"}</span>
+                      </div>
+                    </div>
+                  </section>
+                </div>
+
+                <section className="tech-panel preview-panel flex min-h-[300px] min-w-0 flex-col">
+                  <div className="panel-heading">
+                    <div className="flex items-center gap-2">
+                      <Box size={16} className="text-cyan-300" />
+                      <span className="panel-title">TOOLPATH PREVIEW</span>
+                    </div>
+                    <span className="panel-tag">{lastOutput ? "GENERATED G-CODE" : "AWAITING OUTPUT"}</span>
                   </div>
-                  <Progress
-                    value={Math.round(progress * 100)}
-                    className="mt-2 [&_[data-slot=progress-track]]:bg-white/[0.06]"
-                  />
+                  <div className="min-h-0 flex-1">
+                    {lastOutput && toolpathVisible ? (
+                      <PreviewPage key={lastOutput} path={lastOutput} embedded />
+                    ) : (
+                      <div className="preview-placeholder">
+                        <div className="preview-placeholder-grid" />
+                        <div className="preview-placeholder-crosshair" />
+                        <div className="preview-placeholder-core">
+                          {lastOutput ? <Box size={32} /> : <Cpu size={32} />}
+                          <span>{lastOutput ? "TOOLPATH VIEW HIDDEN" : "AWAITING TOOLPATH DATA"}</span>
+                          <small>{lastOutput ? "Select Preview to display the generated path" : "Convert an ISEL / CAM / NC file to inspect its toolpath here"}</small>
+                          {lastOutput && (
+                            <Button onClick={showToolpath} className="scada-button scada-button-primary mt-3 h-8 px-4 text-[10px]">
+                              <Box size={13} /> Show Preview
+                            </Button>
+                          )}
+                        </div>
+                        <span className="preview-coordinate preview-coordinate-top">X / Y / Z AXIS</span>
+                        <span className="preview-coordinate preview-coordinate-bottom">3D TOOLPATH VISUALISATION</span>
+                      </div>
+                    )}
+                  </div>
                 </section>
               </div>
 
-              <section className="fluent-card flex min-h-0 flex-1 flex-col">
-                <Label className="mb-1 text-[11px] tracking-widest text-zinc-500">CONVERSION LOG</Label>
-                <div
-                  ref={logBox}
-                  className={`select-text min-h-0 flex-1 overflow-y-auto rounded-lg border p-2 text-[11.5px] leading-5 ${
-                    dropping ? "border-fluent-accent/60 bg-fluent-accent/10" : "border-white/[0.08] bg-isel-deep/80"
-                  }`}
-                >
-                  {log.map((line, i) => (
-                    <div key={i} className="whitespace-pre-wrap text-isel-log">
-                      {line}
+              <div className="dashboard-bottom grid h-[142px] shrink-0 gap-3 md:grid-cols-[minmax(0,1.25fr)_minmax(240px,0.75fr)]">
+                <section className="tech-panel event-panel flex min-h-0 flex-col">
+                  <div className="panel-heading">
+                    <div className="flex items-center gap-2">
+                      <Activity size={15} className="text-cyan-300" />
+                      <span className="panel-title">EVENT STREAM</span>
                     </div>
-                  ))}
-                </div>
-              </section>
+                    <span className="panel-tag">CONVERSION LOG</span>
+                  </div>
+                  <div
+                    ref={logBox}
+                    className={"event-log select-text min-h-0 flex-1 overflow-y-auto p-3 " + (dropping ? "event-log-drop" : "")}
+                  >
+                    {log.map((line, i) => (
+                      <div key={i} className="event-log-line whitespace-pre-wrap">{line}</div>
+                    ))}
+                  </div>
+                </section>
+
+                <section className={"tech-panel progress-panel flex min-h-0 flex-col " + (status === "Conversion complete!" ? "progress-panel-success" : status === "Error occurred" ? "progress-panel-error" : "")}>
+                  <div className="panel-heading">
+                    <div className="flex items-center gap-2">
+                      {status === "Conversion complete!" ? <CheckCircle2 size={15} className="text-emerald-300" /> : <ShieldCheck size={15} className="text-cyan-300" />}
+                      <span className="panel-title">PROCESS RESULT</span>
+                    </div>
+                    <span className="panel-tag">{busy ? "ACTIVE" : "LOCAL"}</span>
+                  </div>
+                  <div className="flex min-h-0 flex-1 flex-col justify-center p-3">
+                    <div className="flex items-center gap-2">
+                      <span className={status === "Conversion complete!" ? "status-led" : status === "Error occurred" ? "status-led-error" : "status-led status-led-blue"} />
+                      <span className={"truncate text-[12px] font-semibold " + statusColor}>{status}</span>
+                    </div>
+                    <p className="mt-2 truncate text-[10px] text-slate-500" title={lastOutput ?? ""}>
+                      {lastOutput ? lastOutput.replace(/\\/g, "/").split("/").pop() : "Output file will appear here"}
+                    </p>
+                    <div className="mt-2 flex items-center justify-between text-[9px] tracking-wider text-slate-600">
+                      <span>PROGRAM ESTIMATE</span>
+                      <span className="font-mono text-slate-400">{Math.round(progress * 100)}%</span>
+                    </div>
+                  </div>
+                </section>
+              </div>
             </div>
           )}
         </main>
       </div>
 
-      <Separator className="bg-white/[0.08]" />
-      <footer className="flex h-7 shrink-0 items-center justify-between px-4 text-[11px] text-zinc-500 select-none">
-        <span>
-          Enter <span className="text-zinc-600">convert</span> · Ctrl+B <span className="text-zinc-600">browse</span> · drop
-          a file anywhere
+      <footer className="app-footer flex h-7 shrink-0 items-center justify-between gap-3 px-4 text-[10px] select-none">
+        <span className="truncate">
+          <span className="text-cyan-200">ENTER</span> Convert
+          <span className="mx-2 text-slate-700">·</span>
+          <span className="text-cyan-200">CTRL+B</span> Browse
+          <span className="mx-2 text-slate-700">·</span>
+          Drag & drop source file
         </span>
-        <span className="font-mono">v{version}</span>
+        <span className="shrink-0 font-mono tracking-wider">ISIN HEATERS LTD. · v{version}</span>
       </footer>
 
       <Dialog open={msg !== null} onOpenChange={(o) => !o && setMsg(null)}>
-        <DialogContent className="border-white/[0.14] bg-isel-dialog text-zinc-100 backdrop-blur-xl">
+        <DialogContent className="scada-dialog border-cyan-300/20 bg-[#0b1c2e] text-slate-100 backdrop-blur-xl">
           <DialogHeader>
             <DialogTitle>{msg?.title}</DialogTitle>
           </DialogHeader>
-          <div className="select-text whitespace-pre-wrap text-[13px] text-zinc-300">{msg?.body}</div>
+          <div className="select-text whitespace-pre-wrap text-[13px] leading-6 text-slate-300">{msg?.body}</div>
           <DialogFooter>
-            <Button onClick={() => setMsg(null)}>OK</Button>
+            <Button onClick={() => setMsg(null)} className="scada-button scada-button-primary">OK</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
