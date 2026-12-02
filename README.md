@@ -88,8 +88,3 @@ without the window for scripting: `ISEL_to_Gcode.exe convert in.isel out.ngc [--
 including two real customer programs in `tests/fixtures`, and checks that corner
 feed reduction never changes a coordinate, a movement or a line number — only
 the `F` values.
-
-Pushing to `main` publishes a release automatically: the `Release` workflow reads the
-version from `src-tauri/Cargo.toml`, runs the tests, builds and attaches the exe. If that
-version is already released it does nothing, so a push that does not bump the version
-publishes nothing.
