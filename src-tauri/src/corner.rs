@@ -42,6 +42,16 @@
 //! steps each turn a few degrees is an arc even when the window walk flags every
 //! one of them as a corner, and a short move that commits depth is a plunge rather
 //! than a cut, so it ends a run instead of stitching two passes into one path.
+//!
+//! A run can also end where a short move commits depth while the tool keeps
+//! cutting — a raster row reaching a wall, or a row ending where a narrow
+//! contour turns back. That break hides a vertex: the per-run loops only visit
+//! the points inside a run, so the reversal sat in the gap between two runs and
+//! was never classified. It is judged from the finished run's tail into the
+//! break and out of it, on the segments short enough to slow; the long rows that
+//! meet a plain step-over keep their feed, because a segment is never split and
+//! slowing a whole row for a pass-end U-turn is the straight-line slowdown that
+//! was reported before.
 
 use crate::convert::parse_coord;
 use serde::{Deserialize, Serialize};
@@ -225,6 +235,40 @@ pub struct CornerPlan {
 struct Group {
     pts: Vec<(f64, f64, f64)>,
     lines: Vec<u64>,
+}
+
+/// A depth-committing short move ends a run, but the tool keeps cutting
+/// through it, so both ends of that break are real corners — a raster row
+/// ending in a step-over at a wall, a row ending where a narrow contour turns
+/// back. The per-run loops only visit points `1..n-1`, so neither end would
+/// ever be classified; kept until the next run's first segment supplies the
+/// outgoing direction.
+struct Break {
+    /// Unit direction of the finished run's last segment (run's own mode: Z is
+    /// zero in XY mode).
+    dir: (f64, f64, f64),
+    /// Input line of that segment, its length, and the depth-committing move's line.
+    tail_line: u64,
+    tail_len: f64,
+    gap_line: u64,
+    /// Where the finished run ended — the start of the break.
+    start: (f64, f64, f64),
+}
+
+/// Turn between two unit directions, degrees. 3D is unsigned (a bend in space
+/// has no side); XY is signed in the classifier's convention, so the magnitude
+/// is what a feed decision reads.
+fn turn_deg(a: (f64, f64, f64), b: (f64, f64, f64), d3: bool) -> f64 {
+    if d3 {
+        let (cx, cy, cz) = (
+            a.1 * b.2 - a.2 * b.1,
+            a.2 * b.0 - a.0 * b.2,
+            a.0 * b.1 - a.1 * b.0,
+        );
+        cx.hypot(cy).hypot(cz).atan2(a.0 * b.0 + a.1 * b.1 + a.2 * b.2).to_degrees()
+    } else {
+        (a.0 * b.1 - a.1 * b.0).atan2(a.0 * b.0 + a.1 * b.1).to_degrees().abs()
+    }
 }
 
 /// The run as a path parameterised by arc length, so a direction can be asked
@@ -536,9 +580,29 @@ impl Group {
         }
         for (s, f) in factors.iter().enumerate() {
             if *f < 1.0 - 1e-9 {
-                plan.factors.insert(lines[s], *f);
+                // A junction factor may already sit on this line (see
+                // `junction` in `analyze_with`); the stronger reduction wins.
+                let e = plan.factors.entry(lines[s]).or_insert(1.0);
+                *e = e.min(*f);
             }
         }
+    }
+
+    /// Direction of the run's last segment, in the run's own mode (Z is zero
+    /// in XY mode), with that segment's input line — together with the next
+    /// run's first segment it is the vertex a run break hides.
+    fn tail_dir(&self, d3: bool) -> Option<((f64, f64, f64), u64, f64)> {
+        if self.pts.len() < 2 {
+            return None;
+        }
+        let (a, b) = (self.pts[self.pts.len() - 2], self.pts[self.pts.len() - 1]);
+        let mut d = (b.0 - a.0, b.1 - a.1, if d3 { b.2 - a.2 } else { 0.0 });
+        let l = d.0.hypot(d.1).hypot(d.2);
+        if l <= TOL_MM {
+            return None;
+        }
+        d = (d.0 / l, d.1 / l, d.2 / l);
+        Some((d, *self.lines.last()?, l))
     }
 }
 
@@ -560,6 +624,16 @@ pub fn analyze_with(text: &str, params: &CornerParams) -> CornerPlan {
         scan3d: runs.values().any(|v| *v),
     };
     let mut group = Group::default();
+    // A depth-committing short move ends a run, but the tool keeps cutting: on
+    // a raster pass the row ends in a 0.1-0.4 mm step-over (usually with a Z
+    // step) and the tool reverses into the next row, and at a narrow tip the
+    // row ends where the contour turns back. The per-run loops only visit the
+    // points 1..n-1, so that vertex would never be classified and the machine
+    // would take the reversal at full feed. Keep the closed run's tail
+    // direction so the junction can be judged when the next run's first
+    // segment appears; a rapid or any other command clears it, because there
+    // the tool does not continue along the path.
+    let mut junction: Option<Break> = None;
     // XY mode: Z never participates in the geometry, it can only end a run.
     // Scan mode (see `scan_runs`, or the module doc) measures the full 3D
     // path — per run, never for the whole file at once. `run_key` marks the
@@ -576,6 +650,7 @@ pub fn analyze_with(text: &str, params: &CornerParams) -> CornerPlan {
             group.flush(&mut plan, &p, d3);
             run_key = 0;
             d3 = false;
+            junction = None;
         };
     }
     for raw in text.lines() {
@@ -600,13 +675,70 @@ pub fn analyze_with(text: &str, params: &CornerParams) -> CornerPlan {
                 // (a G53 block or an offset switch that no move has
                 // re-established yet): no segment may bridge onto it, so the
                 // run picks up from the move that starts at this endpoint.
-                None => group.flush(&mut plan, &p, d3),
+                None => {
+                    group.flush(&mut plan, &p, d3);
+                    junction = None;
+                }
                 Some((xy_step, dz)) => {
                     if xy_step > TOL_MM
                         && ((d3 && pos.ok[2])
                             || xy_step >= p.window_mm
                             || dz.map_or(false, |dz| dz.abs() * 2.0 <= xy_step))
                     {
+                        // First segment of a run that follows a depth-committing
+                        // break: judge both ends of the break — the finished
+                        // run's tail into the step-over, and the step-over into
+                        // this segment. Both are corners the per-run loops
+                        // cannot see (see `junction`).
+                        if group.pts.is_empty() {
+                            if let Some(b) = junction.take() {
+                                let gap = (
+                                    pos.xyz.0 - b.start.0,
+                                    pos.xyz.1 - b.start.1,
+                                    pos.xyz.2 - b.start.2,
+                                );
+                                let mut e = (target.0 - pos.xyz.0, target.1 - pos.xyz.1, 0.0);
+                                if d3 {
+                                    e.2 = target.2 - pos.xyz.2;
+                                }
+                                let le = e.0.hypot(e.1).hypot(e.2);
+                                let lg = gap.0.hypot(gap.1).hypot(gap.2);
+                                let short = |l: f64| l <= p.ramp_max_seg_mm;
+                                // A pass end — two long rows meeting a step-over —
+                                // is a reversal the controller makes on its own,
+                                // and slowing the rows for it is the straight-line
+                                // slowdown. Only a break whose vertex sits on a
+                                // short segment (a wall lead-in, a narrow tip) is a
+                                // cutting corner; even then a long segment keeps
+                                // its feed, because a segment is never split.
+                                if le > TOL_MM && (short(b.tail_len) || short(le)) {
+                                    let unit = |v: (f64, f64, f64), l: f64| (v.0 / l, v.1 / l, v.2 / l);
+                                    let head = unit(e, le);
+                                    let mut corner = |deg: f64, a: (u64, f64), c: (u64, f64)| {
+                                        let f = factor_with(deg, &p.profile);
+                                        if deg > p.min_turn_deg && f < 1.0 - MIN_REDUCTION {
+                                            plan.corners += 1;
+                                            for (key, len) in [a, c] {
+                                                if short(len) {
+                                                    let e = plan.factors.entry(key).or_insert(1.0);
+                                                    *e = e.min(f);
+                                                }
+                                            }
+                                        }
+                                    };
+                                    if lg > TOL_MM {
+                                        let g = unit(gap, lg);
+                                        let (t1, t2) = (turn_deg(b.dir, g, d3), turn_deg(g, head, d3));
+                                        corner(t1, (b.tail_line, b.tail_len), (b.gap_line, lg));
+                                        corner(t2, (b.gap_line, lg), (processed, le));
+                                    } else {
+                                        // A gap that only plunges leaves no XY
+                                        // direction: the runs meet head on.
+                                        corner(turn_deg(b.dir, head, d3), (b.tail_line, b.tail_len), (processed, le));
+                                    }
+                                }
+                            }
+                        }
                         group.push(pos.xyz, target, processed);
                     } else if cc.contains_key(&'Z') && dz.map_or(true, |dz| dz.abs() > TOL_MM) {
                         // X/Y repeated with Z moving — or with a Z word whose
@@ -627,6 +759,15 @@ pub fn analyze_with(text: &str, params: &CornerParams) -> CornerPlan {
                         // unmeasurable never trigger the halving.
                         let diving = xy_step <= TOL_MM && dz.map_or(false, |dz| dz < 0.0);
                         let park_line = group.lines.last().copied();
+                        if let Some((dir, tail_line, tail_len)) = group.tail_dir(d3) {
+                            junction = Some(Break {
+                                dir,
+                                tail_line,
+                                tail_len,
+                                gap_line: processed,
+                                start: pos.xyz,
+                            });
+                        }
                         group.flush(&mut plan, &p, d3);
                         if diving {
                             if let Some(line) = park_line {

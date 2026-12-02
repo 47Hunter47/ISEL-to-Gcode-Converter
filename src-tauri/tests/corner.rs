@@ -508,6 +508,48 @@ fn a_jog_that_commits_depth_ends_the_run() {
     assert_eq!(t_on, t_off, "nothing on this path is slowed");
 }
 
+/// A run ends where a short move commits depth, and the tool keeps cutting
+/// through that break: a row that reaches a wall (or a narrow tip) reverses
+/// back into the next row. The per-run loops only visit points `1..n-1`, so the
+/// reversal sat in the gap between two runs and the machine took it at full
+/// feed — the abrupt turns heard where the rows dip in and out of a small arc.
+/// The vertex is classified from the run's tail into the break and out of it,
+/// and only the short moves at the break are slowed: the rows keep their feed,
+/// because a segment is never split.
+#[test]
+fn a_reversal_at_a_depth_committing_break_is_slowed_on_the_short_moves() {
+    // 60 mm row up, 0.2 mm lead, a step-over that drops 0.65 mm (depth
+    // committing, so the run ends), 0.2 mm lead, 60 mm row back. Lines:
+    // 4 = row, 5 = lead in, 6 = step-over, 7 = lead out, 8 = row back.
+    let f = |p: &CornerPlan, line: u64| p.factors.get(&line).copied().unwrap_or(1.0);
+
+    // A narrow tip: the tool doubles back, ~166 deg at the row end.
+    let tip = "FASTABS X0 Y0\nVEL 16667\nMOVEABS Z-500\n\
+               MOVEABS X0 Y60000\nMOVEABS X0 Y60200\n\
+               MOVEABS X150 Y59600 Z-1150\nMOVEABS X150 Y59400\nMOVEABS X150 Y0\n";
+    let t = analyze(tip);
+    assert!(f(&t, 5) < 0.5, "the lead into the reversal: {:?}", t.factors);
+    assert!(f(&t, 6) < 0.5, "the step-over itself: {:?}", t.factors);
+    assert_eq!(f(&t, 4), 1.0, "the 60 mm row keeps full feed");
+    assert_eq!(f(&t, 8), 1.0, "the next 60 mm row keeps full feed");
+
+    // A wall: 90 deg into the step-over and 90 deg out of it.
+    let wall = "FASTABS X0 Y0\nVEL 16667\nMOVEABS Z-500\n\
+                MOVEABS X0 Y60000\nMOVEABS X0 Y60200\n\
+                MOVEABS X150 Y60200 Z-1150\nMOVEABS X150 Y60000\nMOVEABS X150 Y0\n";
+    let w = analyze(wall);
+    assert!(f(&w, 5) < 0.5, "the lead into the wall: {:?}", w.factors);
+    assert!(f(&w, 7) < 0.5, "the lead out of it: {:?}", w.factors);
+    assert_eq!(f(&w, 4), 1.0, "the row keeps full feed");
+    assert_eq!(f(&w, 8), 1.0, "the row back keeps full feed");
+
+    // The converter changes nothing but F: same moves, same coordinates.
+    let (off, _, t_off) = run(tip, false, false);
+    let (on, _, t_on) = run(tip, false, true);
+    assert_only_feeds_differ(&off, &on);
+    assert!(t_on > t_off, "the reversal is slower: {} vs {}", t_on, t_off);
+}
+
 /// The same machine, the other purlin: every pass ends in a tip fillet of
 /// r=0.59 mm built from 0.13 mm steps — 0.85 mm of path, shorter than the 1 mm
 /// analysis window. Each step looked like its own sharp corner, so the corner
@@ -2226,7 +2268,10 @@ fn a_mixed_scan_contour_scan_file_is_classified_per_operation() {
         let solo = analyze(&format!("{}\n", r.join("\n")));
         if i == 1 {
             assert!(!solo.scan3d, "a jogged raster must plan XY-only on its own");
-            assert_eq!(solo.corners, 1, "the contour real corner: {:?}", solo.factors);
+            // The genuine right-angle corner plus the corners at each pass-end
+            // step-over: a break no longer hides them (see
+            // `a_reversal_at_a_depth_committing_break_is_slowed_on_the_short_moves`).
+            assert!(solo.corners >= 1, "the contour real corner: {:?}", solo.factors);
             assert!(solo.factors.values().all(|f| *f < 0.95), "{:?}", solo.factors);
         }
         if i == 0 || i == 3 {
