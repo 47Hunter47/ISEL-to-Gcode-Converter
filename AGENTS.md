@@ -77,9 +77,7 @@ written in English.
   other, then re-measure with `tools/preview-bench.html` (serve the repo through vite
   dev, feed it a payload dumped by `tests/preview_bench`-style code, watch frame cost
   and paint in chromium headless — `bringToFront` first or rAF never fires).
-- The preview is its own OS window (webview label `preview`, `preview.html?p=<path>`).
-  Headless evidence: `ISEL_PREVIEW=<out.ngc>` opens the preview at startup and a second
-  top-level window shows up via `EnumWindows`.
+- The converter embeds `PreviewPage` in the main dashboard after a G-code output exists; it uses the same `preview_data`, `preview_stats` and `preview_fit` commands and GPU path renderer. The standalone `preview.html?p=<path>` entry and `load-path` event remain supported for diagnostics/compatibility. The normal user flow must keep the toolpath viewport inside the main window.
 - The exe file icon and Win32 version resource come from the resource `tauri-build`
   embeds from `bundle.icon` in `tauri.conf.json` (assets/icon.ico); pure Rust, no windres.
 - Conversion log/status strings shown to the user are the python port's wording, spacing
