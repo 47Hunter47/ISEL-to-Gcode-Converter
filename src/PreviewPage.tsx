@@ -87,7 +87,7 @@ export default function PreviewPage({ path: suppliedPath, embedded = false }: Pr
   const [colors, setColors] = useState<GLPalette | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [isoOn, setIsoOn] = useState(false);
+  const [isoOn, setIsoOn] = useState(true);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const labelRef = useRef<HTMLCanvasElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -101,7 +101,7 @@ export default function PreviewPage({ path: suppliedPath, embedded = false }: Pr
     gridDirty: false,
     bounds: null,
     cam: { ox: 0, oy: 0, scale: 1 },
-    view: { ...VIEW_TOP },
+    view: { ...VIEW_ISO },
     w: 1,
     h: 1,
     dpr: 1,
@@ -323,8 +323,8 @@ export default function PreviewPage({ path: suppliedPath, embedded = false }: Pr
       L.payload = null;
       L.bounds = null;
       L.grid = null;
-      L.view = { ...VIEW_TOP };
-      setIsoOn(false);
+      L.view = { ...VIEW_ISO };
+      setIsoOn(true);
       Promise.all([api.previewData(p), api.previewStats(p)])
         .then(async ([buf, sum]) => {
           if (L.loadSeq !== seq || L.path !== p) return;
