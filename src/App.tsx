@@ -400,7 +400,7 @@ export default function App() {
           {page === "variables" ? (
             <div className="grid min-h-0 flex-1 content-start grid-cols-1 gap-3 overflow-y-auto xl:grid-cols-2">
               {cornerParams && (
-                <section className="tech-panel select-text">
+                <section className="tech-panel select-text flex min-h-0 flex-col">
                   <div className="panel-heading">
                     <div className="flex items-center gap-2">
                       <Settings2 size={16} className="text-cyan-300" />
@@ -408,7 +408,7 @@ export default function App() {
                     </div>
                     <span className="panel-tag">G1 / ADAPTIVE</span>
                   </div>
-                  <div className="p-4">
+                  <div className="min-h-0 flex-1 overflow-y-auto p-4">
                     <p className="mb-4 text-[11px] leading-5 text-slate-400">
                       Used when Corner Feed Reduction is enabled on the Converter page. Changes apply to the next conversion; values are clamped to a usable range by the converter.
                     </p>
@@ -462,7 +462,7 @@ export default function App() {
                 </section>
               )}
               {velRatio !== null && (
-                <section className="tech-panel select-text">
+                <section className="tech-panel select-text flex min-h-0 flex-col">
                   <div className="panel-heading">
                     <div className="flex items-center gap-2">
                       <Gauge size={16} className="text-cyan-300" />
@@ -470,7 +470,7 @@ export default function App() {
                     </div>
                     <span className="panel-tag">ISEL → G-CODE</span>
                   </div>
-                  <div className="p-4">
+                  <div className="min-h-0 flex-1 overflow-y-auto p-4">
                     <p className="mb-4 text-[11px] leading-5 text-slate-400">
                       ISEL VEL values are divided by this number to produce the G-code F value in mm/min. 16.6667 matches the ISIN machine (VEL 25005 → F1500). Change only when your controller uses a different ratio.
                     </p>
@@ -526,7 +526,7 @@ export default function App() {
           ) : (
             <div className="dashboard-layout flex min-h-0 flex-1 flex-col gap-3">
               <div className="dashboard-grid grid min-h-0 flex-1 gap-3 md:grid-cols-[minmax(280px,0.78fr)_minmax(0,1.55fr)]">
-                <div className="flex min-h-0 flex-col gap-3">
+                <div className="flex min-h-0 flex-col gap-3 overflow-y-auto">
                   <section className="tech-panel shrink-0">
                     <div className="panel-heading">
                       <div className="flex items-center gap-2">
@@ -614,7 +614,7 @@ export default function App() {
                     </div>
                   </section>
 
-                  <section className="tech-panel min-h-0 flex-1">
+                  <section className="tech-panel shrink-0 flex flex-col">
                     <div className="panel-heading">
                       <div className="flex items-center gap-2">
                         <Radio size={15} className="text-cyan-300" />
@@ -624,7 +624,7 @@ export default function App() {
                         {busy ? "RUNNING" : status === "Conversion complete!" ? "COMPLETE" : status === "Error occurred" ? "FAULT" : "STANDBY"}
                       </span>
                     </div>
-                    <div className="flex h-full flex-col justify-center p-3.5">
+                    <div className="flex flex-1 flex-col justify-center p-3.5">
                       <div className="flex items-center gap-2">
                         <span className="status-led" />
                         <span className={"text-[12px] font-medium " + statusColor}>{status}</span>
