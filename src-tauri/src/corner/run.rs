@@ -50,8 +50,11 @@ use super::policy::{factor_with, radius_factor, CornerParams};
 use super::{CornerPlan, MIN_REDUCTION, TOL_MM};
 
 /// The move that parks the tool over a dive point runs at half feed: a pass
-/// must not enter a Z plunge at full speed. Only that one line; the dive
-/// itself stays at the plunge feed the converter times in 3D.
+/// must not enter a Z plunge at full speed. Only that one line, and only
+/// while the park is short (`CornerParams::short_seg`) — a segment is never
+/// split, so halving a long approach would slow metres of straight to pay
+/// for the arrival at the dive point. The dive itself stays at the plunge
+/// feed the converter times in 3D.
 pub(super) const PLUNGE_PRE_FEED: f64 = 0.5;
 
 /// One continuous machining run (XY, or XYZ in scan mode). `pts[0]` is the
@@ -148,11 +151,6 @@ impl Group {
     /// True while no cutting segment has been admitted to the run yet.
     pub(super) fn pts_empty(&self) -> bool {
         self.pts.is_empty()
-    }
-
-    /// Input line of the last admitted segment, if any.
-    pub(super) fn last_line(&self) -> Option<u64> {
-        self.lines.last().copied()
     }
 
     /// Direction of the run's last segment, in the run's own mode (Z is zero

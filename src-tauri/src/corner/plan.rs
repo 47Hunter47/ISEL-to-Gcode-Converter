@@ -19,7 +19,8 @@
 //!      keeps cutting; `judge_break` classifies the vertex the break hides
 //!      (see `Break` in `run`);
 //!    * a **dive** — X/Y repeated, Z down: the run ends and the line that
-//!      parked the tool over the dive is halved (`PLUNGE_PRE_FEED`);
+//!      parked the tool over the dive is halved (`PLUNGE_PRE_FEED`), but only
+//!      while that park segment is short enough to carry the reduction;
 //!    * a **native arc** (`CWABS`/`CCWABS`) — one input line, many G1 moves in
 //!      linearised output, so it gets one factor keyed by its own line.
 //! 5. **Emit** — `Group::flush` for the finished run; its factors merge with
@@ -132,7 +133,7 @@ pub fn analyze_with(text: &str, params: &CornerParams) -> CornerPlan {
                         // or a dive reached with the Z step unmeasurable never
                         // trigger the halving.
                         let diving = xy_step <= TOL_MM && dz.map_or(false, |dz| dz < 0.0);
-                        let park_line = group.last_line();
+                        let mut park = None;
                         if let Some((dir, tail_line, tail_len)) = group.tail_dir(d3) {
                             junction = Some(Break {
                                 dir,
@@ -141,18 +142,21 @@ pub fn analyze_with(text: &str, params: &CornerParams) -> CornerPlan {
                                 gap_line: processed,
                                 start: pos.xyz,
                             });
+                            // Only a park that is itself short halves: a
+                            // segment is never split, so halving a long
+                            // approach slows the whole straight to pay for
+                            // the arrival — the same failure `judge_break`
+                            // refuses for the reversal at a row end.
+                            if diving && p.short_seg(tail_len) {
+                                park = Some(tail_line);
+                            }
                         }
                         group.flush(&mut plan, &p, d3);
-                        if diving {
-                            if let Some(line) = park_line {
-                                let f = plan
-                                    .factors
-                                    .get(&line)
-                                    .copied()
-                                    .unwrap_or(1.0)
-                                    .min(PLUNGE_PRE_FEED);
-                                plan.factors.insert(line, f);
-                            }
+                        if let Some(line) = park {
+                            // merge with whatever the run's own stages wrote:
+                            // the stronger reduction wins
+                            let e = plan.factors.entry(line).or_insert(1.0);
+                            *e = e.min(PLUNGE_PRE_FEED);
                         }
                     }
                     // A duplicate point with no Z change is neither: it is

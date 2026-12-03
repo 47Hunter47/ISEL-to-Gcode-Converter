@@ -394,22 +394,18 @@ fn repeated_xy_with_only_z_moving_is_never_a_corner_and_never_reduced() {
     // The regression: X/Y repeated on the line but only Z moves. It used to be a
     // zero-length XY segment that a nearby corner could hand a factor to, while
     // the converter times the move in 3D — so the plunge ran at corner feed.
-    // The dive line itself is still never reduced; what it now does (user rule)
-    // is halve the feed of the line that parked the tool over the dive point.
+    // The dive line itself is still never reduced; the dive-prep halving (user
+    // rule) rides on the park line only while that park is short, and a 100 mm
+    // straight is far beyond the gate (see `a_dive_at_the_end_of_a_long_row...`).
     let text = "VEL 16667\nMOVEABS X0 Y0 Z0\nMOVEABS X100000 Y0 Z0\n\
 MOVEABS X100000 Y0 Z-500\nMOVEABS X100000 Y10000 Z-500\n";
     let p = analyze(text);
     assert_eq!(p.corners, 0, "the run ends at the plunge: {:?}", p.factors);
-    assert_eq!(p.factors.len(), 1, "{:?}", p.factors);
-    assert_eq!(p.factors.get(&4), None, "the dive line itself is never reduced: {:?}", p.factors);
-    assert_eq!(p.factors.get(&3), Some(&0.5), "the approach into the dive halves: {:?}", p.factors);
+    assert!(p.factors.is_empty(), "the long park is not halved: {:?}", p.factors);
 
     let (on, _, _) = run(text, false, true);
     let (off, _, _) = run(text, false, false);
-    assert_only_feeds_differ(&off, &on);
-    // half feed on the approach, the dive itself restores the plunge feed
-    // (the third F is the header's initial feed word)
-    assert_eq!(on.matches(" F").count(), 3, "approach + restore:\n{}", on);
+    assert_eq!(on, off, "no factor here, output untouched:\n{}", on);
 }
 
 #[test]
@@ -1552,15 +1548,10 @@ fn a_real_z_plunge_still_ends_the_run() {
         "a plunge must split the run, so the corner has no neighbour to be measured against: {:?}",
         plunged.factors
     );
-    // the straight stays a straight; only the line parking the tool over the
-    // dive point halves, and that halving rides on it alone
-    assert_eq!(plunged.factors.len(), 1, "{:?}", plunged.factors);
-    assert_eq!(
-        plunged.factors.get(&4),
-        Some(&0.5),
-        "the line before the dive halves: {:?}",
-        plunged.factors
-    );
+    // the straight stays a straight: the dive-prep halving only rides on a
+    // park that is short, and this 10 mm approach is beyond the gate; the
+    // vertex the break hides meets the same long-park skip in `judge_break`
+    assert!(plunged.factors.is_empty(), "{:?}", plunged.factors);
 }
 
 #[test]
@@ -1594,19 +1585,21 @@ fn corner_on_changes_only_feed_words_when_a_point_repeats() {
 #[test]
 fn the_move_parking_the_tool_over_a_dive_point_halves_its_feed() {
     // user rule: a pure-Z descent must not be entered at full cutting speed.
-    // Only the line that parks the tool at the dive XY halves; the dive line
-    // itself keeps the plunge feed (pure_z_line_never_carries_a_reduced_feed
-    // pins that side), a jog (XY+Z step-over) is not a dive, and a level
-    // change done at a rapid has no cut line before it to halve.
+    // Only the line that parks the tool at the dive XY halves, and only while
+    // that park is short enough to carry the reduction (see
+    // `a_dive_at_the_end_of_a_long_row_does_not_slow_the_row` for the gate);
+    // the dive line itself keeps the plunge feed (pure_z_line_never_carries_a_
+    // reduced_feed pins that side), a jog (XY+Z step-over) is not a dive, and
+    // a level change done at a rapid has no cut line before it to halve.
     let dive = "VEL 16667\nFASTABS X0 Y0\nMOVEABS X0 Y0 Z0\n\
-                MOVEABS X50000 Y0 Z0\nMOVEABS Z-100\nMOVEABS X0 Y0 Z-100\n";
+                MOVEABS X2500 Y0 Z0\nMOVEABS Z-100\nMOVEABS X0 Y0 Z-100\n";
     let p = analyze(dive);
     assert_eq!(p.factors.get(&4), Some(&0.5), "{:?}", p.factors);
     assert_eq!(p.factors.len(), 1, "the halving rides once: {:?}", p.factors);
     let (on, _, t_on) = run(dive, false, true);
     let (off, _, t_off) = run(dive, false, false);
     assert_only_feeds_differ(&off, &on);
-    let park = on.lines().find(|l| l.contains("X50.000 Y0.000 Z0.000")).unwrap();
+    let park = on.lines().find(|l| l.contains("X2.500 Y0.000 Z0.000")).unwrap();
     assert!(park.contains(" F500"), "the approach halves: {}", park);
     assert!(
         on.lines().any(|l| l.contains(" G1 ") && l.ends_with("Z-0.100 F1000")),
@@ -1627,6 +1620,34 @@ fn the_move_parking_the_tool_over_a_dive_point_halves_its_feed() {
     let jog = "VEL 16667\nMOVEABS X0 Y0 Z0\nMOVEABS X50000 Y0 Z0\n\
                MOVEABS X50100 Y0 Z-100\nMOVEABS X0 Y0 Z-100\n";
     assert!(analyze(jog).factors.is_empty(), "a jog is not a dive: {:?}", analyze(jog).factors);
+}
+
+#[test]
+fn a_dive_at_the_end_of_a_long_row_does_not_slow_the_row() {
+    // The serpentine raster of real programs: rows joined by a pure-Z infeed
+    // at their ends. Halving a park longer than `ramp_max_seg_mm` pays for
+    // the arrival by slowing the whole straight — the same failure
+    // `judge_break` avoids when it refuses to slow a long row for the
+    // reversal it ends on. The rule may only halve while the park itself is
+    // short (a segment is never split).
+    let row = "VEL 25005\nFASTABS X0 Y0\nMOVEABS X60000 Y0\nMOVEABS Z-100\n\
+               MOVEABS X0 Y0\nMOVEABS Z-200\nMOVEABS X60000 Y0\n";
+    let p = analyze(row);
+    assert!(
+        p.factors.is_empty(),
+        "the 60 mm rows ran at the dive-preparation feed: {:?}",
+        p.factors
+    );
+    let (on, _, t_on) = run(row, false, true);
+    let (off, _, t_off) = run(row, false, false);
+    assert_eq!(on, off, "a row that only reverses has nothing to reduce:\n{}", on);
+    assert_eq!(t_on, t_off);
+
+    // The rule itself survives the gate: a park that is genuinely short
+    // still halves before the dive.
+    let short = "VEL 25005\nFASTABS X0 Y0\nMOVEABS X3000 Y0\nMOVEABS Z-100\nMOVEABS X0 Y0\n";
+    let s = analyze(short);
+    assert_eq!(s.factors.get(&3), Some(&0.5), "{:?}", s.factors);
 }
 
 // ── arc symmetry, arc representation, and 180° turns ───────────────────────
@@ -2162,17 +2183,18 @@ M30
 
 #[test]
 fn an_unknown_z_blocks_the_plunge_feed_halving() {
-    // The downward-plunge rule halves the feed of the move that parks the
-    // tool over a dive. That rule is a claim about depth: with the work Z
+    // the dive-prep rule halves the feed of the move that parks the tool
+    // over a dive. That rule is a claim about depth: with the work Z
     // invalidated by a G53 block the dive depth is unknown, and the
-    // halving may not fire on an invented distance.
+    // halving may not fire on an invented distance. (The park here is 2.5 mm
+    // so the length gate is open: the test pins the depth-claim guard alone.)
     let blocked = "\
 FASTABS X0 Y0 Z0
 MOVEABS X20000 Y0 Z0
-MOVEABS X40000 Y0 Z0
+MOVEABS X22500 Y0 Z0
 @G53 G0 Z25000
-MOVEABS X60000 Y0
-MOVEABS X60000 Y0 Z-5000
+MOVEABS X25000 Y0
+MOVEABS X25000 Y0 Z-5000
 M30
 ";
     let known = blocked.replace("@G53 G0 Z25000\n", "");
