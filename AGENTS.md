@@ -11,8 +11,8 @@ written in English.
 - `src-tauri/` is the whole Rust program: library + one executable, `ISEL_to_Gcode`.
   `src/convert.rs` conversion, `src/fanuc.rs` Fanuc-dialect detection and rewrite into
   ISEL lines before conversion (its F->VEL multiplier mirrors convert's divisor),
-  `src/corner.rs` corner feed reduction (read-only
-  geometry analysis), `src/gcode.rs` G-code parser for the preview, `src/preview.rs` the
+  `src/corner/` corner feed reduction (read-only geometry analysis; see the
+  pipeline section below), `src/gcode.rs` G-code parser for the preview, `src/preview.rs` the
   preview camera math + the GL payload builder (egui-free, testable without a window),
   `src/commands.rs` the Tauri
   commands the UI calls, `src/app.rs` tauri window creation + startup diagnostics,
@@ -25,6 +25,30 @@ written in English.
 - The Python program that produced the goldens is not in the tree. "python line N"
   references in comments belong to it; recover with
   `git show 9b1fa1d^:isel_to_gcode_gui.py`.
+
+### Corner module — one stage per file
+
+`src/corner.rs` was split into a pipeline; keep the split when editing, and put a new
+rule in the stage that owns it, not in the driver:
+
+| File | Owns |
+|---|---|
+| `mod.rs` | contract, the stage map, the geometry-class table, shared constants |
+| `stream.rs` | the only place that reads ISEL words: `WorkPos` (per-axis validity), `move_deltas`, `scan_runs` (per-run XY vs 3D) |
+| `geometry.rs` | measurement only: `Path` (arc-length parameterisation), `snap`, `step_turns`, `turn_deg`, `segment_len` |
+| `run.rs` | stages A–D on one finished run: measure → rounded chains → sharp corners → curve sections |
+| `plan.rs` | the driver: command dispatch, run admission (`is_cut_step`), `native_arc` (CWABS/CCWABS), `judge_break` |
+| `policy.rs` | `CornerParams`, the angle profile, `factor_with`, `radius_factor` |
+
+Detection map — use it before "fixing" a missing slowdown:
+
+- sharp edge / edge in fine steps → corner candidate, stage C
+- fillet or tip shorter than the window → chain of candidates, stage B
+- partial arc / polyline circle → run of `curve` vertices, stage D
+- **full circle** is not detected here: `convert::try_arc_fit` does it, G2/G3 mode only
+- native `CWABS`/`CCWABS` → `plan::native_arc`, one factor on the block's own line
+- reversal hidden by a run break (row end at a wall or a narrow tip) → `plan::judge_break`
+- 3D surface scan → the same stages with `d3` geometry
 
 ## Commands
 - Local build/test: `export PATH="$HOME/tools/w64devkit/bin:$PATH"`;
@@ -85,12 +109,18 @@ written in English.
 - The UI needs the WebView2 runtime (built into Windows 11, delivered with Edge updates
   on Windows 10). Keep the "could not open a window" error actionable.
 - Keep the `.ngc`/`.isel`/`.ncp` CRLF pins in `.gitattributes`.
-- After a code change refresh both graphs: codegraph `sync` and `graphify update .`.
+- After a code change refresh both graphs: codegraph `sync`, and for graphify the machine's
+  update script. graphify lives in its own venv — running `python -m graphify` with the
+  default interpreter reports "not installed" even when it is, so never conclude from that.
+  `.codegraph/` is untracked, so `sync` produces no diff; `graphify-out/` is tracked, so a
+  refresh shows up in the next commit.
 
 ## Don't
 - In corner feed reduction do not split segments, add or remove points, round coordinates
   or smooth the path; only the F value of existing G1 lines is scaled, and with the
   option off the output stays byte-identical.
+- Do not merge `src/corner/` back into one file, and do not add a classification rule to
+  `plan.rs`: one geometry class belongs to exactly one stage (see the table above).
 - Do not bring back a Python/.NET/Electron layer; delivery is a single exe with no
   installation. Tauri is the one allowed web stack because it embeds everything in the
   Rust exe.
