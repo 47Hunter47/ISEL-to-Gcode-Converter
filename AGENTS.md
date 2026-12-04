@@ -54,6 +54,10 @@ Detection map — use it before "fixing" a missing slowdown:
 - Local build/test: `export PATH="$HOME/tools/w64devkit/bin:$PATH"`;
   `npm install && npm run build` (dist/ must exist before the cargo steps), then
   `cd src-tauri && cargo test && cargo build --release`.
+- Build artefacts are disposable and the C: drive is small: repeated `cargo test` grows
+  `src-tauri/target/debug` to tens of GB (measured: 58 GB). Run tests with
+  `CARGO_INCREMENTAL=0` and, after a heavy session, `rm -rf src-tauri/target/debug`;
+  `target/release` stays (the exe is the deliverable and also lives on the GitHub release).
 - Windows GNU only. Keep `-C link-self-contained=yes` in `src-tauri/.cargo/config.toml`.
 - UI dev loop: `npm run tauri dev` (vite on port 1420 + hot reload).
 - CLI: `ISEL_to_Gcode.exe convert <in.isel> <out.ngc> [--arcs] [--corners]` — flags come
