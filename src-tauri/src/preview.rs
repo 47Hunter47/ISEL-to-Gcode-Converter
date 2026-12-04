@@ -24,6 +24,9 @@ use serde::{Deserialize, Serialize};
 pub const COLOR_CUT: &str = "#00C0E0";
 pub const COLOR_RAPID: &str = "#E04040";
 pub const COLOR_ARC: &str = "#F08818";
+/// Cut blocks the converter slowed down (corner feed reduction, a dive park):
+/// the green says "reduced feed" without changing the cyan of the rest.
+pub const COLOR_SLOW: &str = "#00D060";
 pub const COLOR_BG: &str = "#000E1A";
 pub const COLOR_GRID: &str = "#10374F";
 pub const COLOR_AXIS: &str = "#1C5A78";
@@ -115,7 +118,7 @@ pub fn fit(data: &GcodeParsed, v: &ViewDir, width: f32, height: f32) -> Camera {
 /// Header length of the binary toolpath payload (see gl_stream). The front
 /// end's parser (src/lib/glpayload.ts) re-derives the offsets; the wire test
 /// below pins this side.
-pub const PAYLOAD_HEADER_BYTES: usize = 104;
+pub const PAYLOAD_HEADER_BYTES: usize = 8 + 7 * 12 + 4 * 8;
 
 fn nib(b: u8) -> u32 {
     match b {
@@ -136,10 +139,11 @@ fn hex_rgb(hex: &str) -> [f32; 3] {
 
 /// GL-ready toolpath in one flat little-endian buffer: world-space f32 xyz
 /// triples with every polyline pre-expanded into independent GL_LINES pairs,
-/// grouped by move type in the old draw order (rapid -> cut -> arc). Header:
-///   u32 version(1) | u32 vertex_count |
-///   6 x [f32 r, g, b] in order rapid, cut, arc, bg, grid, axis |
-///   3 x [u32 start, u32 count] in order rapid, cut, arc |
+/// grouped by move type in the old draw order (rapid -> cut -> slow -> arc).
+/// Header:
+///   u32 version(2) | u32 vertex_count |
+///   7 x [f32 r, g, b] in order rapid, cut, slow, arc, bg, grid, axis |
+///   4 x [u32 start, u32 count] in order rapid, cut, slow, arc |
 /// then vertex_count * 3 f32 xyz. A group of fewer than 2 points contributes
 /// nothing (python drew no line from a lone point).
 pub fn gl_stream(data: &GcodeParsed) -> Vec<u8> {
@@ -147,8 +151,9 @@ pub fn gl_stream(data: &GcodeParsed) -> Vec<u8> {
     // zero-length skip), then prepend the header that reports that count
     let mut body: Vec<u8> = Vec::new();
     let mut vert = 0u32;
-    let mut ranges = [(0u32, 0u32); 3];
-    for (i, mt) in [Mt::Rapid, Mt::Cut, Mt::Arc].iter().enumerate() {
+    let order = [Mt::Rapid, Mt::Cut, Mt::Slow, Mt::Arc];
+    let mut ranges = [(0u32, 0u32); 4];
+    for (i, mt) in order.iter().enumerate() {
         let start = vert;
         for (gmt, pts) in &data.groups {
             if *gmt != *mt || pts.len() < 2 {
@@ -173,9 +178,11 @@ pub fn gl_stream(data: &GcodeParsed) -> Vec<u8> {
         ranges[i] = (start, vert - start);
     }
     let mut out: Vec<u8> = Vec::with_capacity(PAYLOAD_HEADER_BYTES + body.len());
-    out.extend_from_slice(&1u32.to_le_bytes()); // version
+    out.extend_from_slice(&2u32.to_le_bytes()); // version
     out.extend_from_slice(&vert.to_le_bytes()); // vertex_count
-    for c in [COLOR_RAPID, COLOR_CUT, COLOR_ARC, COLOR_BG, COLOR_GRID, COLOR_AXIS] {
+    for c in [
+        COLOR_RAPID, COLOR_CUT, COLOR_SLOW, COLOR_ARC, COLOR_BG, COLOR_GRID, COLOR_AXIS,
+    ] {
         for f in hex_rgb(c) {
             out.extend_from_slice(&f.to_le_bytes());
         }
@@ -199,9 +206,10 @@ mod tests {
             groups: vec![
                 (Mt::Rapid, vec![(0.0, 0.0, 0.0), (0.0, 0.0, 0.0)]),
                 (Mt::Cut, vec![(0.0, 0.0, 0.0), (100.0, 0.0, 0.0), (100.0, 50.0, 0.0)]),
+                (Mt::Slow, vec![(100.0, 50.0, 0.0), (100.0, 60.0, 0.0)]),
             ],
             counts: Counts { rapid: 1, cut: 2, arc: 0 },
-            bounds: Bounds { min_x: 0.0, max_x: 100.0, min_y: 0.0, max_y: 50.0 },
+            bounds: Bounds { min_x: 0.0, max_x: 100.0, min_y: 0.0, max_y: 60.0 },
         }
     }
 
@@ -215,38 +223,53 @@ mod tests {
     #[test]
     fn gl_stream_wire_layout_matches_the_documented_offsets() {
         let b = gl_stream(&sample());
-        assert_eq!(u32_at(&b, 0), 1, "version");
+        assert_eq!(u32_at(&b, 0), 2, "version");
         // the rapid group is one zero-length segment (both points equal) ->
         // skipped, exactly as canvas drew nothing for it; the cut group's two
-        // real segments give 4 vertices
-        assert_eq!(u32_at(&b, 4), 4, "two cut segments, no zero-length lines");
+        // real segments give 4 vertices, the slow group's one segment 2 more
+        assert_eq!(u32_at(&b, 4), 6, "no zero-length lines");
         // header colors, in the documented order: rapid #E04040 at offset 8
         assert_eq!(
             (f32_at(&b, 8), f32_at(&b, 12), f32_at(&b, 16)),
             (0xE0 as f32 / 255.0, 0x40 as f32 / 255.0, 0x40 as f32 / 255.0)
         );
-        // bg #000E1A is the 4th color -> offset 8 + 3*12
+        // slow #00D060 is the 3rd color -> offset 8 + 2*12
         assert_eq!(
-            (f32_at(&b, 44), f32_at(&b, 48), f32_at(&b, 52)),
+            (f32_at(&b, 32), f32_at(&b, 36), f32_at(&b, 40)),
+            (0.0, 0xD0 as f32 / 255.0, 0x60 as f32 / 255.0)
+        );
+        // bg #000E1A is the 5th color -> offset 8 + 4*12
+        assert_eq!(
+            (f32_at(&b, 56), f32_at(&b, 60), f32_at(&b, 64)),
             (0.0, 0x0E as f32 / 255.0, 0x1A as f32 / 255.0)
         );
-        // ranges: rapid (0,0), cut (0,4), arc (4,0) at offsets 80/88/96
-        assert_eq!((u32_at(&b, 80), u32_at(&b, 84)), (0, 0));
-        assert_eq!((u32_at(&b, 88), u32_at(&b, 92)), (0, 4));
-        assert_eq!((u32_at(&b, 96), u32_at(&b, 100)), (4, 0));
-        assert_eq!(b.len(), PAYLOAD_HEADER_BYTES + 4 * 12);
+        // ranges: rapid (0,0), cut (0,4), slow (4,2), arc (6,0) at 92/100/108/116
+        assert_eq!((u32_at(&b, 92), u32_at(&b, 96)), (0, 0));
+        assert_eq!((u32_at(&b, 100), u32_at(&b, 104)), (0, 4));
+        assert_eq!((u32_at(&b, 108), u32_at(&b, 112)), (4, 2));
+        assert_eq!((u32_at(&b, 116), u32_at(&b, 120)), (6, 0));
+        assert_eq!(b.len(), PAYLOAD_HEADER_BYTES + 6 * 12);
         // cut segment pairs: (0,0,0)->(100,0,0) then (100,0,0)->(100,50,0)
         assert_eq!(
-            (f32_at(&b, 104), f32_at(&b, 108), f32_at(&b, 112)),
+            (f32_at(&b, 124), f32_at(&b, 128), f32_at(&b, 132)),
             (0.0, 0.0, 0.0)
         );
         assert_eq!(
-            (f32_at(&b, 116), f32_at(&b, 120), f32_at(&b, 124)),
+            (f32_at(&b, 136), f32_at(&b, 140), f32_at(&b, 144)),
             (100.0, 0.0, 0.0)
         );
         assert_eq!(
-            (f32_at(&b, 104 + 3 * 12), f32_at(&b, 104 + 3 * 12 + 4), f32_at(&b, 104 + 3 * 12 + 8)),
+            (f32_at(&b, 124 + 3 * 12), f32_at(&b, 124 + 3 * 12 + 4), f32_at(&b, 124 + 3 * 12 + 8)),
             (100.0, 50.0, 0.0)
+        );
+        // the slow segment follows the cut vertices
+        assert_eq!(
+            (f32_at(&b, 124 + 4 * 12), f32_at(&b, 124 + 4 * 12 + 4), f32_at(&b, 124 + 4 * 12 + 8)),
+            (100.0, 50.0, 0.0)
+        );
+        assert_eq!(
+            (f32_at(&b, 124 + 5 * 12), f32_at(&b, 124 + 5 * 12 + 4), f32_at(&b, 124 + 5 * 12 + 8)),
+            (100.0, 60.0, 0.0)
         );
     }
 
@@ -266,9 +289,9 @@ mod tests {
     fn fit_centers_and_scales_to_rect() {
         // port of preview.rs's test of the same name (egui Rect -> plain w/h)
         let cam = fit(&sample(), &VIEW_TOP, 500.0, 200.0);
-        // height-limited: 200 - 2*48 padding = 104 px for 50 world units
-        assert!((cam.scale - 104.0 / 50.0).abs() < 1e-3, "scale {}", cam.scale);
-        let c0 = project(&cam, &VIEW_TOP, (50.0, 25.0, 0.0)); // world center
+        // height-limited: 200 - 2*48 padding = 104 px for 60 world units
+        assert!((cam.scale - 104.0 / 60.0).abs() < 1e-3, "scale {}", cam.scale);
+        let c0 = project(&cam, &VIEW_TOP, (50.0, 30.0, 0.0)); // world center
         assert!((c0[0] - 250.0).abs() < 1.0 && (c0[1] - 100.0).abs() < 1.0, "{:?}", c0);
     }
 
@@ -365,8 +388,8 @@ mod scene_tests {
         // arc file carries far fewer points than its linearised twin
         let g1 = gl_stream(&load("/sample_expected.g1.ngc"));
         let arcs = gl_stream(&load("/sample_expected.arcs.ngc"));
-        assert_eq!(u32_at(&g1, 100), 0, "g1 has no arc vertices");
-        assert!(u32_at(&arcs, 100) > 0, "arcs file must produce arc vertices");
+        assert_eq!(u32_at(&g1, 120), 0, "g1 has no arc vertices");
+        assert!(u32_at(&arcs, 120) > 0, "arcs file must produce arc vertices");
         assert!(arcs.len() < g1.len());
     }
 }

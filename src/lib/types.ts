@@ -1,7 +1,7 @@
 // Mirrors the serde shapes in src-tauri/src (field names identical on purpose:
 // Rust is the single source, these types only describe the wire).
 
-export type Mt = "rapid" | "cut" | "arc";
+export type Mt = "rapid" | "cut" | "slow" | "arc";
 
 export interface Camera {
   ox: number;

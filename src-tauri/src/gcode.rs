@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
-pub enum Mt { Rapid, Cut, Arc }
+pub enum Mt { Rapid, Cut, Slow, Arc }
 
 #[derive(Default, Clone, Copy, Debug, serde::Serialize)]
 pub struct Counts { pub rapid: usize, pub cut: usize, pub arc: usize }
@@ -42,6 +42,7 @@ fn re(pat: &str) -> &'static Regex {
                 r"Y(-?\d+(?:\.\d+)?)",
                 r"Z(-?\d+(?:\.\d+)?)",
                 r"R(-?\d+(?:\.\d+)?)",
+                r"F(\d+(?:\.\d+)?)",
             ]
             .iter()
             .map(|p| (*p, Regex::new(p).unwrap()))
@@ -112,7 +113,7 @@ pub fn parse_gcode(path: &str) -> Result<GcodeParsed, String> {
             groups.push((mt, vec![]));
         }
         groups.last_mut().unwrap().1.push((x, y, z));
-        match mt { Mt::Rapid => counts.rapid += 1, Mt::Cut => counts.cut += 1, Mt::Arc => counts.arc += 1 }
+        match mt { Mt::Rapid => counts.rapid += 1, Mt::Cut | Mt::Slow => counts.cut += 1, Mt::Arc => counts.arc += 1 }
         if x < min_x { min_x = x; }
         if x > max_x { max_x = x; }
         if y < min_y { min_y = y; }
@@ -120,6 +121,9 @@ pub fn parse_gcode(path: &str) -> Result<GcodeParsed, String> {
         any = true;
     };
     let (mut cx, mut cy, mut cz) = (0.0, 0.0, 0.0);
+    // Base feed: the F the converter writes on its own line when the VEL
+    // changes. A G1 block printing a lower F is a corner-reduction block.
+    let mut base: Option<f64> = None;
     for line in raw.lines() {
         let line = line.trim();
         if line.is_empty() { continue; }
@@ -134,7 +138,16 @@ pub fn parse_gcode(path: &str) -> Result<GcodeParsed, String> {
         // G01/G02/G03 are G1/G2/G3. \d+ is greedy, so what follows the digits
         // is the first non-digit char: a letter means the word ended (G1X10
         // still parses), a dot is a fractional non-motion code (G0.1, G91.1).
-        let Some(g) = re(r"^G(\d+)(.?)").captures(&ln) else { continue };
+        let f_word = re(r"F(\d+(?:\.\d+)?)")
+            .captures(&ln)
+            .and_then(|c| c[1].parse::<f64>().ok());
+        let Some(g) = re(r"^G(\d+)(.?)").captures(&ln) else {
+            // No motion on this line: an `F` here is the feed in force.
+            if let Some(f) = f_word {
+                base = Some(f);
+            }
+            continue;
+        };
         if &g[2] == "." { continue; }
         let Ok(code) = g[1].parse::<u32>() else { continue };
         let (is_g0, is_g1, is_g2, is_g3) = match code {
@@ -155,8 +168,16 @@ pub fn parse_gcode(path: &str) -> Result<GcodeParsed, String> {
             push(Mt::Rapid, cx, cy, cz);
             push(Mt::Rapid, nx, ny, nz);
         } else if is_g1 {
-            push(Mt::Cut, cx, cy, cz);
-            push(Mt::Cut, nx, ny, nz);
+            // This block runs at the F it prints, else at the feed in force; a
+            // value below the base one is a corner feed reduction and is
+            // painted green in the preview.
+            let f = f_word.or(base).unwrap_or(0.0);
+            let mt = match base {
+                Some(b) if f < b - 0.5 => Mt::Slow,
+                _ => Mt::Cut,
+            };
+            push(mt, cx, cy, cz);
+            push(mt, nx, ny, nz);
         } else if (is_g2 || is_g3) && r_val.is_some() {
             for (ax, ay) in arc_to_polyline(cx, cy, nx, ny, r_val.unwrap(), is_g2) {
                 push(Mt::Arc, ax, ay, cz);

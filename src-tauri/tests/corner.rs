@@ -1051,10 +1051,14 @@ fn mixed_path_reduces_features_and_recovers_full_feed() {
     for s in 1..=4 {
         assert!(seg(&p, s) <= 0.4 + 1e-6, "90 degree corner segment {s}: {}", seg(&p, s));
     }
-    for s in 5..=11 {
+    for s in 5..=10 {
         let f = seg(&p, s);
         assert!(f < 1.0 - 1e-9 && f >= 0.25 - 1e-6, "r3 arc segment {s}: {f}");
     }
+    // The 10 mm straight leaving the arc runs at full feed: accelerating away
+    // from a turn needs no distance, and a fine step at the turn carries the
+    // slow feed (see `raster_row_keeps_its_feed...`).
+    assert!((seg(&p, 11) - 1.0).abs() < 1e-9, "exit straight: {}", seg(&p, 11));
     assert!(seg(&p, 12) >= 0.98, "no feed recovery before the notch: {}", seg(&p, 12));
     for s in 13..=17 {
         assert!(seg(&p, s) <= 0.45, "notch segment {s}: {}", seg(&p, s));
@@ -2329,4 +2333,31 @@ fn a_mixed_scan_contour_scan_file_is_classified_per_operation() {
     let n = diffs.len();
     diffs.truncate(12);
     assert!(n == 0, "map differs ({} entries): {:?}", n, diffs);
+}
+
+/// Serpentine raster: 200 mm rows joined by 0.2 mm step-overs (a real mould
+/// program, see the raster report). The step-over is the turn's carrier; the
+/// row next to it keeps full feed, or every row of the raster runs at corner
+/// speed for a turn at its very end.
+#[test]
+fn raster_row_keeps_its_feed_when_a_fine_step_carries_the_turn() {
+    let mut pts = vec![(0.0, 0.0), (0.0, 200.0)];
+    for i in 1..=6 {
+        let x = i as f64 * 0.2;
+        let (from, to) = if i % 2 == 1 { (200.0, 0.0) } else { (0.0, 200.0) };
+        pts.push((x, from));
+        pts.push((x, to));
+    }
+    let p = analyze(&prog(&pts));
+    assert!(p.corners >= 4, "row ends not classified: {}", p.corners);
+    for s in 0..pts.len() - 1 {
+        let len = (pts[s + 1].0 - pts[s].0).hypot(pts[s + 1].1 - pts[s].1);
+        if len > 1.0 {
+            assert_eq!(seg(&p, s), 1.0, "row {} of {} mm was slowed", s, len);
+        }
+    }
+    assert!(
+        (1..pts.len() - 1).step_by(2).any(|s| seg(&p, s) < 1.0),
+        "the step-overs at the row ends did not slow"
+    );
 }

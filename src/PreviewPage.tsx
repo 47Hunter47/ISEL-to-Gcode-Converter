@@ -185,6 +185,7 @@ export default function PreviewPage({ path: suppliedPath, embedded = false }: Pr
     for (const [r, c] of [
       [L.payload.ranges.rapid, C.rapid],
       [L.payload.ranges.cut, C.cut],
+      [L.payload.ranges.slow, C.slow],
       [L.payload.ranges.arc, C.arc],
     ] as const) {
       if (!r.count) continue;
@@ -528,6 +529,7 @@ export default function PreviewPage({ path: suppliedPath, embedded = false }: Pr
           <span className="preview-kicker">LIVE TOOLPATH</span>
           <span className="flex items-center gap-3 text-[10px] text-slate-400">
             {legend(lc("cut"), "CUT")}
+            {legend(lc("slow"), "SLOW")}
             {legend(lc("arc"), "ARC")}
             {legend(lc("rapid"), "RAPID")}
           </span>

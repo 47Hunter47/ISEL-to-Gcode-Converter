@@ -1,0 +1,73 @@
+// The preview paints a corner-reduced cut block green: convert with corner
+// feed reduction, then follow the real path (parse -> gl_stream) and check the
+// slow range and its colour. The geometry itself must not change.
+use isel_to_gcode::convert::convert_file;
+use isel_to_gcode::corner::CornerParams;
+use isel_to_gcode::gcode::parse_gcode;
+use isel_to_gcode::preview::{gl_stream, PAYLOAD_HEADER_BYTES};
+
+/// Serpentine raster: 200 mm rows joined by 0.2 mm step-overs, the shape of the
+/// mould program that reported a whole-row slowdown.
+fn raster() -> String {
+    let mut s = String::from("FASTABS X0 Y0\nVEL 16667\n");
+    let mut y = 0.0;
+    for i in 0..=6 {
+        let x = i as f64 * 0.2;
+        if i > 0 {
+            s.push_str(&format!("MOVEABS X{:.0} Y{:.0}\n", x * 1000.0, y * 1000.0));
+        }
+        y = if i % 2 == 0 { 200.0 } else { 0.0 };
+        s.push_str(&format!("MOVEABS X{:.0} Y{:.0}\n", x * 1000.0, y * 1000.0));
+    }
+    s
+}
+
+fn convert(corners: bool, tag: &str) -> Vec<u8> {
+    let dir = std::env::temp_dir();
+    let inp = dir.join(format!("isel_slow_{}_{}.isel", tag, std::process::id()));
+    let outp = dir.join(format!("isel_slow_{}_{}.ngc", tag, std::process::id()));
+    std::fs::write(&inp, raster()).unwrap();
+    let mut none: Option<Box<dyn FnMut(f64, &str)>> = None;
+    let params = corners.then(CornerParams::default);
+    convert_file(
+        inp.to_str().unwrap(),
+        outp.to_str().unwrap(),
+        false,
+        params.as_ref(),
+        &mut |_: &str| {},
+        &mut none,
+    )
+    .unwrap();
+    let parsed = parse_gcode(outp.to_str().unwrap()).unwrap();
+    let _ = std::fs::remove_file(&inp);
+    let _ = std::fs::remove_file(&outp);
+    gl_stream(&parsed)
+}
+
+fn u32_at(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
+}
+
+#[test]
+fn reduced_cut_blocks_land_in_the_green_range() {
+    let on = convert(true, "on");
+    let off = convert(false, "off");
+    // ranges: rapid 92, cut 100, slow 108, arc 116 (see preview::gl_stream)
+    assert!(u32_at(&off, 108 + 4) == 0, "corners off drew slow blocks");
+    assert!(u32_at(&on, 108 + 4) > 0, "corner blocks are not green");
+    // the palette carries the green at offset 8 + 2*12
+    let want = [
+        0x00 as f32 / 255.0,
+        0xD0u8 as f32 / 255.0,
+        0x60u8 as f32 / 255.0,
+    ];
+    for (i, w) in want.iter().enumerate() {
+        let got = f32::from_le_bytes(on[32 + i * 4..36 + i * 4].try_into().unwrap());
+        assert_eq!(got, *w, "slow colour channel {}", i);
+    }
+    assert_eq!(
+        on.len() - PAYLOAD_HEADER_BYTES,
+        off.len() - PAYLOAD_HEADER_BYTES,
+        "corner mode changed the drawn geometry"
+    );
+}

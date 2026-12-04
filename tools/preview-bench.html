@@ -31,9 +31,9 @@
       const fetchMs = performance.now() - t0;
 
       const P = parsePreviewPayload(bufReal); // shipped parser
-      const sum = P.ranges.rapid.count + P.ranges.cut.count + P.ranges.arc.count;
+      const sum = P.ranges.rapid.count + P.ranges.cut.count + P.ranges.slow.count + P.ranges.arc.count;
       if (sum !== P.vertices) fail.push(`range sum ${sum} != vertices ${P.vertices}`);
-      if (bufReal.byteLength !== 104 + P.vertices * 12) fail.push("buffer size != header claim");
+      if (bufReal.byteLength !== 124 + P.vertices * 12) fail.push("buffer size != header claim");
       const top = viewBasis({ yaw_deg: 0, tilt_deg: -90 }); // shipped basis
       if (top[4] !== 0) fail.push("wz carries weight in the exact top preset");
       if (top.some(Number.isNaN)) fail.push("NaN basis");
@@ -102,6 +102,7 @@
         for (const [r, c] of [
           [P.ranges.rapid, P.colors.rapid],
           [P.ranges.cut, P.colors.cut],
+          [P.ranges.slow, P.colors.slow],
           [P.ranges.arc, P.colors.arc],
         ]) {
           if (!r.count) continue;

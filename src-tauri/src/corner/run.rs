@@ -278,10 +278,30 @@ fn apply_sharp_corners(
         if !turns.cand[i] || rounded[i] {
             continue;
         }
+        // Near a short U-turn the window sees the reversal from a vertex on the
+        // long straight either side of it: that vertex itself is collinear, so
+        // slowing its segment is the whole-row slowdown (a raster row picked up
+        // a 180 deg corner it never turns). Only a vertex whose own step turn
+        // is real can be a corner; a degenerate neighbour leaves the step turn
+        // undefined and is judged by the window alone.
+        let adjacent_real = segment_len(pts, i - 1, d3) > TOL_MM
+            && segment_len(pts, i, d3) > TOL_MM;
+        if adjacent_real && turns.raw[i].abs() < cp.min_turn_deg {
+            continue;
+        }
         let f = factor_with(turns.t[i].abs(), &cp.profile);
         if f >= 1.0 - MIN_REDUCTION {
             continue;
         }
+        // A turn with a step shorter than the analysis window beside it sits in
+        // a dense feature (a raster step-over, a tip): that step carries the
+        // slow feed and the long run next to it keeps its own, or a whole
+        // raster row runs at corner speed for a turn at its very end. A corner
+        // between ordinary segments has no such carrier, so both take the
+        // factor (a segment is never split; that is the only way to arrive at
+        // the corner slowly).
+        let fine = |l: f64| l > TOL_MM && l < cp.window_mm;
+        let dense = fine(segment_len(pts, i - 1, d3)) || fine(segment_len(pts, i, d3));
         plan.corners += 1;
         // The two segments meeting at the corner run at the corner feed; the
         // segments one further out climb back toward full feed by ramp_mix, so
@@ -297,7 +317,7 @@ fn apply_sharp_corners(
                 continue;
             }
             let s = s as usize;
-            if ramp && !cp.short_seg(segment_len(pts, s, d3)) {
+            if !cp.short_seg(segment_len(pts, s, d3)) && (ramp || dense) {
                 continue;
             }
             factors[s] = factors[s].min(w);
@@ -364,8 +384,11 @@ fn apply_curve_sections(
             // a 12.6 mm straight leading into the arc keeps full feed.
             let lo = start.saturating_sub(1);
             for s in lo..=end.min(factors.len() - 1) {
-                let edge = s == lo || s == end;
-                if edge && !cp.short_seg(segment_len(pts, s, d3)) {
+                // Only a short segment can carry the slow feed: the section can
+                // span the long straight between two curved row ends, and a
+                // segment is never split, so slowing it would slow the whole
+                // straight rather than the turn it leads into.
+                if !cp.short_seg(segment_len(pts, s, d3)) {
                     continue;
                 }
                 factors[s] = factors[s].min(f);

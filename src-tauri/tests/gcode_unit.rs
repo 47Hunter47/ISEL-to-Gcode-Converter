@@ -1,4 +1,4 @@
-use isel_to_gcode::gcode::{arc_to_polyline, parse_gcode, GcodeParsed};
+use isel_to_gcode::gcode::{arc_to_polyline, parse_gcode, GcodeParsed, Mt};
 
 /// Write G-code text to a temp file and parse it. `tag` keeps parallel tests
 /// from colliding on the same file name.
@@ -139,3 +139,19 @@ fn near(a: (f64, f64), b: (f64, f64), tol: f64) -> bool {
     assert_eq!((f.counts.rapid, f.counts.cut, f.counts.arc), (2, 2, 0));
 }
 
+/// A G1 block printing a feed below the base one is a corner-reduction block
+/// and is drawn green; the reduced value applies to that block only, so the
+/// next block without its own F is a normal cut again.
+#[test]
+fn reduced_feed_blocks_are_their_own_move_type() {
+    let g = parse_str(
+        "N00001 G0 Z5.000\nN00002 F1500\nN00003 G1 X10.000 Y0.000\n\
+         N00004 G1 X20.000 Y0.000 F375\nN00005 G1 X30.000 Y0.000\n",
+        "slowfeed",
+    );
+    let kinds: Vec<(Mt, usize)> = g.groups.iter().map(|(m, p)| (*m, p.len())).collect();
+    // rapid (2), cut (2), slow (2), cut (2) - the reduced block splits the run
+    assert_eq!(kinds, vec![(Mt::Rapid, 2), (Mt::Cut, 2), (Mt::Slow, 2), (Mt::Cut, 2)]);
+    // the stats bar still counts every cutting vertex as CUT (6 of them)
+    assert_eq!(g.counts.cut, 6);
+}

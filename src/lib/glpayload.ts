@@ -16,6 +16,7 @@ export type RGB = [number, number, number];
 export interface GLPalette {
   rapid: RGB;
   cut: RGB;
+  slow: RGB;
   arc: RGB;
   bg: RGB;
   grid: RGB;
@@ -25,16 +26,16 @@ export interface GLPalette {
 export interface GLPayload {
   xyz: Float32Array; // world-space vertex triples, view-independent
   vertices: number;
-  ranges: { rapid: GLRange; cut: GLRange; arc: GLRange };
+  ranges: { rapid: GLRange; cut: GLRange; slow: GLRange; arc: GLRange };
   colors: GLPalette;
 }
 
-const HEADER_BYTES = 104; // 8 + 6*12 (palette) + 3*8 (ranges)
+const HEADER_BYTES = 124; // 8 + 7*12 (palette) + 4*8 (ranges)
 
 export function parsePreviewPayload(buf: ArrayBuffer): GLPayload {
   const dv = new DataView(buf);
   const version = dv.getUint32(0, true);
-  if (version !== 1) throw new Error(`Unsupported preview payload version ${version}`);
+  if (version !== 2) throw new Error(`Unsupported preview payload version ${version}`);
   const vertices = dv.getUint32(4, true);
   if (buf.byteLength !== HEADER_BYTES + vertices * 12) throw new Error("Truncated preview payload");
   let o = 8;
@@ -46,6 +47,7 @@ export function parsePreviewPayload(buf: ArrayBuffer): GLPayload {
   const colors: GLPalette = {
     rapid: rgb(),
     cut: rgb(),
+    slow: rgb(),
     arc: rgb(),
     bg: rgb(),
     grid: rgb(),
@@ -56,7 +58,7 @@ export function parsePreviewPayload(buf: ArrayBuffer): GLPayload {
     o += 8;
     return r;
   };
-  const ranges = { rapid: range(), cut: range(), arc: range() };
+  const ranges = { rapid: range(), cut: range(), slow: range(), arc: range() };
   return { xyz: new Float32Array(buf, HEADER_BYTES, vertices * 3), vertices, ranges, colors };
 }
 
