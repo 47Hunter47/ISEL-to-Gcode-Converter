@@ -56,6 +56,7 @@ const CORNER_FIELDS = [
   { key: "minTurnDeg", label: "Min turn angle (°)" },
   { key: "spikeRatio", label: "Corner concentration ratio" },
   { key: "rampMaxSegMm", label: "Max ramp segment (mm)" },
+  { key: "decelZoneMm", label: "Deceleration zone (mm)" },
   { key: "rampMix", label: "Ramp-out mix (0–1)" },
   { key: "arcFullRadiusMm", label: "Full-feed arc radius (mm)" },
 ] as const;

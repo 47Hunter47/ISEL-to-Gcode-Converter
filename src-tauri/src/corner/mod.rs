@@ -1,10 +1,10 @@
 //! Optional adaptive corner feed reduction — G1 (MOVEABS) toolpath only.
 //!
-//! The analysis is read-only: it walks the same ISEL stream the converter
-//! walks, groups continuous XY cutting moves, and returns a *relative* feed
-//! factor per processed input line. No coordinate is moved, merged or dropped;
-//! the converter still emits every original point of every original move — only
-//! the F value on an existing line can differ.
+//! The analysis never changes the path: no coordinate is moved, merged, rounded
+//! or dropped, and the converter still emits every original point of every
+//! original move. Two things can differ in the output — the F value of an
+//! existing line, and, where a feed has to change on a long segment, one point
+//! inserted *on* that segment (see the "never split" note below).
 //!
 //! Direction estimation asks for the chord `window_mm` (a `CornerParams` knob)
 //! of *arc length* behind and ahead of a point, interpolated along the path.
@@ -107,10 +107,19 @@
 //!   row ending where a narrow contour turns back. That break hides a vertex:
 //!   the per-run loops only visit the points inside a run, so the reversal sat
 //!   in the gap between two runs and was never classified. `plan::analyze_with`
-//!   judges it from the finished run's tail into the break and out of it, on the
-//!   segments short enough to slow; the long rows that meet a plain step-over
-//!   keep their feed, because a segment is never split and slowing a whole row
-//!   for a pass-end U-turn is the straight-line slowdown reported once before.
+//!   judges it from the finished run's tail into the break and out of it; the
+//!   long rows that meet a plain step-over keep their feed except for the
+//!   `decel_zone_mm` tail before the break, where an inserted point lets the
+//!   feed drop without slowing metres of straight (see the last rule below).
+//!
+//! # One rule that overrides the old "never split" contract
+//!
+//! A feed can only change at a block boundary, so a corner whose neighbouring
+//! segment is longer than `decel_zone_mm` gets **one point inserted** on that
+//! segment, that far from the corner (`run::zone_insert`). The point lies
+//! exactly on the segment: no coordinate moves, nothing is rounded, the corner
+//! is not cut. Only the inserted block boundary and that stretch's F are new,
+//! and with `decel_zone_mm = 0` nothing is inserted at all.
 //!
 //! # Debugging a wrong feed
 //!
@@ -147,11 +156,31 @@ pub(super) const MIN_REDUCTION: f64 = 0.01;
 /// Used for the analysis only — the emitted coordinates are untouched.
 pub(super) const SNAP_MM: f64 = 0.01;
 
+/// A point inserted on an existing segment to give the deceleration zone a feed
+/// boundary — the machine can only change feed at a block boundary. The point
+/// lies exactly on the segment it splits (`t` of the way along it), so the
+/// machined geometry is untouched: no coordinate moves, nothing is rounded and
+/// no corner is cut.
+#[derive(Clone, Debug)]
+pub struct InsertPoint {
+    pub p: (f64, f64, f64),
+    /// Relative feed of the stretch that ends at this point.
+    pub f: f64,
+    /// Position along the segment, 0 at its start and 1 at its end; orders
+    /// several points on one segment.
+    pub t: f64,
+}
+
 /// Feed factors keyed by processed input line (the 1-based ordinal of a
 /// non-blank, non-comment line, i.e. the same `processed` counter the converter
-/// uses), plus how many corners and curved sections were found.
+/// uses), the points to insert on those lines, plus how many corners and curved
+/// sections were found.
 pub struct CornerPlan {
     pub factors: HashMap<u64, f64>,
+    /// Extra points on the segments of these input lines, in travel order. Each
+    /// one is a new block purely so a feed can change there; the segment's own
+    /// coordinates are still emitted, unchanged.
+    pub inserts: HashMap<u64, Vec<InsertPoint>>,
     pub corners: usize,
     pub arcs: usize,
     /// True when the file was planned as a simultaneous-XYZ surface scan (see

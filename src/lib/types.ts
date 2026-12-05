@@ -61,6 +61,7 @@ export interface CornerParams {
   minTurnDeg: number;
   spikeRatio: number;
   rampMaxSegMm: number;
+  decelZoneMm: number;
   rampMix: number;
   arcFullRadiusMm: number;
   profile: [number, number][];

@@ -27,11 +27,19 @@ pub struct CornerParams {
     /// A corner turns this much more than the path one window away. An arc
     /// turns a similar amount there, so it never passes.
     pub spike_ratio: f64,
-    /// The half-way feed step out of a corner only pays off on the dense
-    /// geometry around it. Segments are never split, so on a long straight it
-    /// would slow down metres of unrelated path; above this length the feed
-    /// returns in one step.
+    /// A segment longer than this carries no ramp step of its own: the half-way
+    /// feed only pays off on the dense geometry around a corner, and a long
+    /// segment's deceleration is handled by `decel_zone_mm` instead.
     pub ramp_max_seg_mm: f64,
+    /// Length of the slow zone on each side of a corner, mm. A block boundary is
+    /// the only place the machine can change feed, so a segment longer than this
+    /// gets one point inserted this far from the corner and only that last
+    /// stretch runs at the corner feed. The distance is a fixed length, not a
+    /// fraction of the segment: stopping distance comes from speed and
+    /// acceleration (`v²/2a`), not from how long the straight happens to be — a
+    /// percentage would slow kilometres of a long raster row and nothing at all
+    /// on a fine step. 0 disables the insertion.
+    pub decel_zone_mm: f64,
     /// How far the segments flanking a corner climb back toward full feed:
     /// 0.5 is the half-way step, 0 steps straight back, 1 keeps them at the
     /// corner feed.
@@ -55,6 +63,7 @@ impl Default for CornerParams {
             min_turn_deg: 12.0,
             spike_ratio: 1.7,
             ramp_max_seg_mm: 4.0,
+            decel_zone_mm: 2.0,
             ramp_mix: 0.5,
             arc_full_radius_mm: 15.0,
             profile: PROFILE.to_vec(),
@@ -96,6 +105,7 @@ impl CornerParams {
             min_turn_deg: num(self.min_turn_deg, d.min_turn_deg, 1.0, 90.0),
             spike_ratio: num(self.spike_ratio, d.spike_ratio, 1.0, 10.0),
             ramp_max_seg_mm: num(self.ramp_max_seg_mm, d.ramp_max_seg_mm, 0.0, 100.0),
+            decel_zone_mm: num(self.decel_zone_mm, d.decel_zone_mm, 0.0, 50.0),
             ramp_mix: num(self.ramp_mix, d.ramp_mix, 0.0, 1.0),
             arc_full_radius_mm: num(self.arc_full_radius_mm, d.arc_full_radius_mm, 0.05, 1000.0),
             profile,
@@ -108,8 +118,8 @@ impl CornerParams {
     }
 
     /// A segment is short enough to carry a ramp / a corner at this length.
-    /// A segment is never split, so a long one would slow metres of unrelated
-    /// path for a feature at its end.
+    /// A long one keeps full feed until its `decel_zone_mm` tail, which is
+    /// where the feed is allowed to change.
     pub(super) fn short_seg(&self, len_mm: f64) -> bool {
         len_mm <= self.ramp_max_seg_mm
     }

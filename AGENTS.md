@@ -120,9 +120,13 @@ Detection map — use it before "fixing" a missing slowdown:
   refresh shows up in the next commit.
 
 ## Don't
-- In corner feed reduction do not split segments, add or remove points, round coordinates
-  or smooth the path; only the F value of existing G1 lines is scaled, and with the
-  option off the output stays byte-identical.
+- In corner feed reduction the machined path must not change: no coordinate moves,
+  nothing is rounded or smoothed, and a point inserted to give the deceleration zone a
+  block boundary lies exactly on the segment it splits. Line count and line numbers may
+  grow only for that reason (a feed can change only at a block boundary); with the
+  option off the output stays byte-identical. The zone is a fixed distance
+  (`decel_zone_mm`), never a percentage of the segment: stopping distance follows from
+  speed and acceleration, not from how long the straight happens to be.
 - Do not merge `src/corner/` back into one file, and do not add a classification rule to
   `plan.rs`: one geometry class belongs to exactly one stage (see the table above).
 - Do not bring back a Python/.NET/Electron layer; delivery is a single exe with no

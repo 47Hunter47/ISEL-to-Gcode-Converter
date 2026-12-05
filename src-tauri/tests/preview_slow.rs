@@ -65,9 +65,43 @@ fn reduced_cut_blocks_land_in_the_green_range() {
         let got = f32::from_le_bytes(on[32 + i * 4..36 + i * 4].try_into().unwrap());
         assert_eq!(got, *w, "slow colour channel {}", i);
     }
-    assert_eq!(
-        on.len() - PAYLOAD_HEADER_BYTES,
-        off.len() - PAYLOAD_HEADER_BYTES,
-        "corner mode changed the drawn geometry"
-    );
+    // The drawn path must not change. Groups are ordered by movement type, so
+    // compare as a set: every vertex of the plain preview is still drawn, and
+    // anything extra is an inserted deceleration point lying on a plain
+    // segment (12 bytes per xyz vertex).
+    let verts = |b: &[u8]| -> Vec<[f64; 3]> {
+        (PAYLOAD_HEADER_BYTES..b.len())
+            .step_by(12)
+            .map(|o| {
+                let f = |k: usize| f32::from_le_bytes(b[o + k..o + k + 4].try_into().unwrap()) as f64;
+                [f(0), f(1), f(2)]
+            })
+            .collect()
+    };
+    let plain = verts(&off);
+    let mut left = plain.clone();
+    for p in verts(&on) {
+        if let Some(k) = left.iter().position(|q| q == &p) {
+            left.remove(k);
+            continue;
+        }
+        let d = plain
+            .windows(2)
+            .map(|w| dist_to_seg(p, w[0], w[1]))
+            .fold(f64::INFINITY, f64::min);
+        assert!(d <= 2e-3, "an inserted vertex {:?} is {:.4} mm off the path", p, d);
+    }
+    assert!(left.is_empty(), "corner mode dropped drawn geometry: {:?}", left);
+}
+
+fn dist_to_seg(p: [f64; 3], a: [f64; 3], b: [f64; 3]) -> f64 {
+    let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let ap = [p[0] - a[0], p[1] - a[1], p[2] - a[2]];
+    let l2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+    let t = if l2 > 0.0 {
+        ((ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / l2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (ap[0] - ab[0] * t).hypot(ap[1] - ab[1] * t).hypot(ap[2] - ab[2] * t)
 }

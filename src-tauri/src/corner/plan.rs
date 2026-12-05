@@ -35,7 +35,7 @@
 
 use super::geometry::turn_deg;
 use super::policy::{factor_with, radius_factor, CornerParams};
-use super::run::{Break, Group, PLUNGE_PRE_FEED};
+use super::run::{zone_insert, Break, Group, PLUNGE_PRE_FEED};
 use super::stream::{move_deltas, scan_runs, wcs_of, WorkPos};
 use super::{CornerPlan, MIN_REDUCTION, TOL_MM};
 use crate::convert::parse_coord;
@@ -54,6 +54,7 @@ pub fn analyze_with(text: &str, params: &CornerParams) -> CornerPlan {
     let runs = scan_runs(text, &p);
     let mut plan = CornerPlan {
         factors: HashMap::new(),
+        inserts: HashMap::new(),
         corners: 0,
         arcs: 0,
         scan3d: runs.values().any(|v| *v),
@@ -316,14 +317,46 @@ fn judge_break(
     }
     let unit = |v: (f64, f64, f64), l: f64| (v.0 / l, v.1 / l, v.2 / l);
     let head = unit(e, le);
-    let mut corner = |deg: f64, a: (u64, f64), c: (u64, f64)| {
+    // The three segments around the break, in travel order: the run's tail
+    // (arriving at `b.start`), the step-over, and the new run's head (arriving
+    // at `head_end`). `at_end` marks the two that end at the vertex.
+    let tail = Slot {
+        line: b.tail_line,
+        len: b.tail_len,
+        from: (
+            b.start.0 - b.dir.0 * b.tail_len,
+            b.start.1 - b.dir.1 * b.tail_len,
+            b.start.2 - b.dir.2 * b.tail_len,
+        ),
+        to: b.start,
+        at_end: true,
+    };
+    let step = Slot { line: b.gap_line, len: lg, from: b.start, to: gap_end, at_end: false };
+    let hd = Slot { line: head_line, len: le, from: gap_end, to: head_end, at_end: true };
+    let mut corner = |deg: f64, a: Slot, c: Slot| {
         let f = factor_with(deg, &p.profile);
         if deg > p.min_turn_deg && f < 1.0 - MIN_REDUCTION {
             plan.corners += 1;
-            for (key, len) in [a, c] {
-                if p.short_seg(len) {
-                    let e = plan.factors.entry(key).or_insert(1.0);
-                    *e = e.min(f);
+            for s in [a, c] {
+                // A long neighbour keeps full feed up to its deceleration zone;
+                // the point inserted there is where the feed is allowed to
+                // change, so the row is not slowed end to end for a pass end.
+                let ins = zone_insert(s.from, s.to, s.at_end, p.decel_zone_mm, if s.at_end { 1.0 } else { f });
+                if p.short_seg(s.len) || ins.is_some() {
+                    if let Some(ins) = &ins {
+                        // The step-over is one of the two neighbours of both
+                        // junctions: it is asked for the same point twice.
+                        let list = plan.inserts.entry(s.line).or_default();
+                        if !list.iter().any(|x| (x.t - ins.t).abs() < 1e-9) {
+                            list.push(ins.clone());
+                        }
+                    }
+                    // The leaving side hands the feed to its inserted point, so
+                    // the line itself keeps full feed for the rest of its length.
+                    if s.at_end || ins.is_none() {
+                        let e = plan.factors.entry(s.line).or_insert(1.0);
+                        *e = e.min(f);
+                    }
                 }
             }
         }
@@ -331,10 +364,21 @@ fn judge_break(
     if lg > TOL_MM {
         let g = unit(gap, lg);
         let (t1, t2) = (turn_deg(b.dir, g, d3), turn_deg(g, head, d3));
-        corner(t1, (b.tail_line, b.tail_len), (b.gap_line, lg));
-        corner(t2, (b.gap_line, lg), (head_line, le));
+        corner(t1, tail, step);
+        corner(t2, step, hd);
     } else {
         // A gap that only plunges leaves no XY direction: the runs meet head on.
-        corner(turn_deg(b.dir, head, d3), (b.tail_line, b.tail_len), (head_line, le));
+        corner(turn_deg(b.dir, head, d3), tail, hd);
     }
+}
+
+/// One of the three segments around a run break, described so the same rule
+/// (slow it, or insert a deceleration point on it) applies to all of them.
+#[derive(Clone, Copy)]
+struct Slot {
+    line: u64,
+    len: f64,
+    from: (f64, f64, f64),
+    to: (f64, f64, f64),
+    at_end: bool,
 }

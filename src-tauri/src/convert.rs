@@ -231,9 +231,10 @@ pub struct Conv {
     buffer_start: Option<Pos>,
     arc_fit_converted: u32,
     arc_fit_skipped: u32,
-    /// Some(..) only when corner feed reduction is on: processed input line ->
-    /// relative feed factor. None keeps every code path on the original feed.
-    corner_factors: Option<HashMap<u64, f64>>,
+    /// Some(..) only when corner feed reduction is on: the per-line feed
+    /// factors and the points to insert for a deceleration zone. None keeps
+    /// every code path on the original feed and the original line sequence.
+    corner: Option<crate::corner::CornerPlan>,
     /// Feed value last written to the file (as printed), so a reduced feed is
     /// restored with one F line and never re-issued unchanged.
     active_f: Option<String>,
@@ -268,7 +269,7 @@ impl Conv {
             buffer_start: None,
             arc_fit_converted: 0,
             arc_fit_skipped: 0,
-            corner_factors: None,
+            corner: None,
             active_f: None,
             unknown_x: false,
             unknown_y: false,
@@ -286,6 +287,28 @@ impl Conv {
 
     fn feed(&self) -> f64 {
         self.current_feed.unwrap_or(0.0)
+    }
+
+    /// Write the feed a corner wants onto a block, but only when the machine is
+    /// not already running it; returns the feed the machine will actually use.
+    /// 1.0 restores the VEL feed, so a reduced value never leaks past the
+    /// corner's influence region. An unreduced block keeps the exact feed: with
+    /// no corner at all, corner mode reports the original converter's time.
+    fn corner_feed(&mut self, cmd: &mut String, feed: f64, f: f64) -> f64 {
+        let txt = if f < 1.0 {
+            format!("{:.0}", feed * f)
+        } else {
+            format!("{:.0}", feed)
+        };
+        if self.active_f.as_deref() != Some(txt.as_str()) {
+            cmd.push_str(&format!(" F{}", txt));
+            self.active_f = Some(txt.clone());
+        }
+        if f < 1.0 {
+            txt.parse().unwrap_or(feed)
+        } else {
+            feed
+        }
     }
 
     fn flush_spindle(&mut self) -> Vec<String> {
@@ -419,7 +442,7 @@ impl Conv {
         // estimate use the same rounded feed.
         let mut eff = base;
         let mut f_word = String::new();
-        if self.corner_factors.is_some() && base != 0.0 {
+        if self.corner.is_some() && base != 0.0 {
             let txt = format!("{:.0}", base * factor);
             if self.active_f.as_deref() != Some(txt.as_str()) {
                 f_word = format!(" F{}", txt);
@@ -634,7 +657,7 @@ pub fn convert_file_with_ratio(
         if plan.scan3d {
             log("3D surface-scan mode: turns are measured on the XYZ path, not the XY projection");
         }
-        Some(plan.factors)
+        Some(plan)
     } else {
         None
     };
@@ -652,7 +675,7 @@ pub fn convert_file_with_ratio(
     };
 
     let mut c = Conv::new(use_arc);
-    c.corner_factors = plan;
+    c.corner = plan;
     let mut header = vec![];
     for kw in ["G21", "G17", "G40", "G49", "G90", "G94"] {
         header.push(c.nline() + kw);
@@ -851,6 +874,38 @@ pub fn convert_file_with_ratio(
                     batch.extend(c.flush_moveabs_buffer(log));
                 }
                 // Direct G1: axes PRESENT on the line are printed even if unchanged.
+                let feed = c.feed();
+                let mut from = c.last_pos;
+                // A feed can only change at a block boundary, so a corner whose
+                // neighbour is longer than the deceleration zone has a point
+                // inserted on that neighbour: the block ending there carries the
+                // zone's feed and the rest of the segment keeps full speed. The
+                // point lies on the segment, so no coordinate of the path moves.
+                let inserts = c.corner.as_ref().and_then(|p| p.inserts.get(&processed)).cloned();
+                if let Some(list) = inserts {
+                    for i in list {
+                        let mut icmd = String::from("G1");
+                        if cc.contains_key(&'X') {
+                            icmd.push_str(&format!(" X{:.3}", i.p.0));
+                        }
+                        if cc.contains_key(&'Y') {
+                            icmd.push_str(&format!(" Y{:.3}", i.p.1));
+                        }
+                        if cc.contains_key(&'Z') {
+                            icmd.push_str(&format!(" Z{:.3}", i.p.2));
+                        }
+                        let ief = c.corner_feed(&mut icmd, feed, i.f);
+                        batch.push(c.nline() + &icmd);
+                        let di = ((i.p.0 - from.x).powi(2)
+                            + (i.p.1 - from.y).powi(2)
+                            + (i.p.2 - from.z).powi(2))
+                        .sqrt();
+                        if feed != 0.0 && measurable {
+                            c.total_time_min += di / ief;
+                        }
+                        from = Pos { x: i.p.0, y: i.p.1, z: i.p.2 };
+                    }
+                }
                 let mut cmd = String::from("G1");
                 if cc.contains_key(&'X') {
                     cmd.push_str(&format!(" X{:.3}", target.x));
@@ -861,45 +916,32 @@ pub fn convert_file_with_ratio(
                 if cc.contains_key(&'Z') {
                     cmd.push_str(&format!(" Z{:.3}", target.z));
                 }
-                let feed = c.feed();
-                let d = ((target.x - c.last_pos.x).powi(2)
-                    + (target.y - c.last_pos.y).powi(2)
-                    + (target.z - c.last_pos.z).powi(2))
+                let d = ((target.x - from.x).powi(2)
+                    + (target.y - from.y).powi(2)
+                    + (target.z - from.z).powi(2))
                 .sqrt();
                 // Corner mode: this movement may run at a reduced feed. F is written
                 // only when the commanded value changes, so straight runs and
                 // restored sections carry no extra F commands. Coordinates are
                 // untouched — the factor only scales the feed.
                 let mut eff = feed;
-                if let Some(factors) = &c.corner_factors {
+                if c.corner.is_some() {
                     // A move that only changes Z is never reduced: the geometry is
                     // XY, and the time here is 3D, so a plunge would otherwise run
                     // at a corner feed that belongs to the surrounding path.
-                    let xy_moved = (target.x - c.last_pos.x).abs() > 1e-9
-                        || (target.y - c.last_pos.y).abs() > 1e-9;
+                    let xy_moved = (target.x - from.x).abs() > 1e-9
+                        || (target.y - from.y).abs() > 1e-9;
                     let f = if xy_moved {
-                        factors.get(&processed).copied().unwrap_or(1.0)
+                        c.corner
+                            .as_ref()
+                            .and_then(|p| p.factors.get(&processed))
+                            .copied()
+                            .unwrap_or(1.0)
                     } else {
                         1.0
                     };
                     if d > 0.0 {
-                        // 1.0 restores the VEL feed, so a reduced value never leaks
-                        // past the corner's influence region.
-                        let txt = if f < 1.0 {
-                            format!("{:.0}", feed * f)
-                        } else {
-                            format!("{:.0}", feed)
-                        };
-                        if c.active_f.as_deref() != Some(txt.as_str()) {
-                            cmd.push_str(&format!(" F{}", txt));
-                            c.active_f = Some(txt.clone());
-                        }
-                        // The machine runs the printed value, so the estimate uses it.
-                        // An unreduced line keeps the exact feed: with no corner at
-                        // all, corner mode then reports the original converter's time.
-                        if f < 1.0 {
-                            eff = txt.parse().unwrap_or(feed);
-                        }
+                        eff = c.corner_feed(&mut cmd, feed, f);
                     }
                 }
                 batch.push(c.nline() + &cmd);
@@ -986,9 +1028,9 @@ pub fn convert_file_with_ratio(
                     // down, a broad one keeps speed. 1.0 also restores the base
                     // feed if a corner left a reduced value in force.
                     let f = c
-                        .corner_factors
+                        .corner
                         .as_ref()
-                        .map(|m| m.get(&processed).copied().unwrap_or(1.0))
+                        .map(|p| p.factors.get(&processed).copied().unwrap_or(1.0))
                         .unwrap_or(1.0);
                     batch.extend(c.linearize_arc(c.last_pos, end, center, cw, f, !c.unknown_z));
                 }

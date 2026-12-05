@@ -22,9 +22,31 @@ fn prog(pts: &[(f64, f64)]) -> String {
     s
 }
 
-/// Relative feed of segment `pts[s] -> pts[s+1]` (1.0 = untouched).
-fn seg(plan: &CornerPlan, s: usize) -> f64 {
+/// Effective feed of an input line, deceleration point included.
+fn line_feed(plan: &CornerPlan, line: u64) -> f64 {
+    let mut f = plan.factors.get(&line).copied().unwrap_or(1.0);
+    for i in plan.inserts.get(&line).into_iter().flatten() {
+        f = f.min(i.f);
+    }
+    f
+}
+
+/// Feed written on segment `pts[s] -> pts[s+1]` itself. 1.0 means the segment
+/// runs at full feed outside its deceleration zone (the zone's point carries
+/// the reduction instead); below 1.0 means the whole segment was slowed.
+fn line_f(plan: &CornerPlan, s: usize) -> f64 {
     plan.factors.get(&(s as u64 + 3)).copied().unwrap_or(1.0)
+}
+
+/// Slowest relative feed on segment `pts[s] -> pts[s+1]` (1.0 = untouched).
+/// A long segment hands its corner feed to an inserted point, so both count.
+fn seg(plan: &CornerPlan, s: usize) -> f64 {
+    let line = s as u64 + 3;
+    let mut f = plan.factors.get(&line).copied().unwrap_or(1.0);
+    for i in plan.inserts.get(&line).into_iter().flatten() {
+        f = f.min(i.f);
+    }
+    f
 }
 
 fn run(text: &str, arc: bool, corner: bool) -> (String, Vec<String>, f64) {
@@ -70,30 +92,99 @@ fn g1_moves(ngc: &str) -> Vec<String> {
         .collect()
 }
 
-/// Every line with its F words dropped: N number, command and coordinates must
-/// match the original converter exactly; only F words may be added, changed or
-/// dropped.
-fn structure(ngc: &str) -> Vec<String> {
-    ngc.lines()
-        .map(|l| {
-            l.split_whitespace()
-                .filter(|t| !t.starts_with('F'))
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .collect()
+/// A G1 movement line ("N00005 G17" must not count as one).
+fn is_move(line: &str) -> bool {
+    line.split_whitespace().any(|t| t == "G1")
 }
 
-/// The immutability contract: same lines, same numbering, same commands, same
-/// coordinates — only F words differ.
-fn assert_only_feeds_differ(off: &str, on: &str) {
-    assert_eq!(off.lines().count(), on.lines().count(), "line count changed");
-    assert_eq!(
-        g1_moves(off),
-        g1_moves(on),
-        "a G1 movement or coordinate changed"
-    );
-    assert_eq!(structure(off), structure(on), "something other than F differs");
+/// Every movement endpoint in the file, in order, flagged G1 or G0: values are
+/// carried forward the way the machine does for axes a block does not restate.
+fn trace(ngc: &str) -> Vec<(bool, [f64; 3])> {
+    let mut cur = [0.0f64; 3];
+    let mut v = Vec::new();
+    for line in ngc.lines() {
+        let kind = if is_move(line) {
+            Some(true)
+        } else if line.split_whitespace().any(|t| t == "G0") {
+            Some(false)
+        } else {
+            None
+        };
+        for t in line.split_whitespace() {
+            let (axis, val) = t.split_at(1);
+            let Ok(x) = val.parse::<f64>() else { continue };
+            match axis {
+                "X" => cur[0] = x,
+                "Y" => cur[1] = x,
+                "Z" => cur[2] = x,
+                _ => {}
+            }
+        }
+        if let Some(g1) = kind {
+            v.push((g1, cur));
+        }
+    }
+    v
+}
+
+fn dist_to_seg(p: [f64; 3], a: [f64; 3], b: [f64; 3]) -> f64 {
+    let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let ap = [p[0] - a[0], p[1] - a[1], p[2] - a[2]];
+    let len2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+    let t = if len2 > 0.0 {
+        ((ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (ap[0] - ab[0] * t).hypot(ap[1] - ab[1] * t).hypot(ap[2] - ab[2] * t)
+}
+
+/// The geometry contract: every original movement is still emitted, in order,
+/// with its coordinates unchanged; anything extra is an inserted point that
+/// lies exactly on the segment it splits. A feed may change, and a deceleration
+/// zone may add a block boundary — nothing else, ever.
+fn assert_same_geometry(off: &str, on: &str) {
+    // Every line that is not a G1 move is identical once F and N are dropped.
+    let keep = |ngc: &str| -> Vec<String> {
+        ngc.lines()
+            .filter(|l| !is_move(l))
+            .map(|l| {
+                l.split_whitespace()
+                    .filter(|t| !t.starts_with('F') && !t.starts_with('N'))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect()
+    };
+    assert_eq!(keep(off), keep(on), "a command other than G1/F changed");
+
+    let plain = trace(off);
+    let got = trace(on);
+    // Walk both in order: every original movement must reappear unchanged, and
+    // anything extra must sit on the straight from the previous emitted point
+    // to the next original one (2 µm: the output grid is 1 µm).
+    let mut j = 0;
+    let mut prev: Option<[f64; 3]> = None;
+    for (g1, p) in &got {
+        if j < plain.len() && plain[j].0 == *g1 && plain[j].1 == *p {
+            j += 1;
+        } else {
+            assert!(*g1, "a non-G1 movement changed: {:?}", p);
+            let from = prev.expect("an inserted point before any movement");
+            let to = plain.get(j).map(|x| x.1).expect("an inserted point past the path");
+            let d = dist_to_seg(*p, from, to);
+            assert!(
+                d <= 2e-3,
+                "an inserted point {:?} is {:.4} mm off the path ({:?} -> {:?})",
+                p,
+                d,
+                from,
+                to
+            );
+        }
+        prev = Some(*p);
+    }
+    assert_eq!(j, plain.len(), "the corner output lost movements");
 }
 
 fn f_values(ngc: &str) -> Vec<f64> {
@@ -305,20 +396,22 @@ fn corner_decision_is_position_independent() {
     // a decision, the whole run is the analysis window
     for n in [8usize, 4998, 12000] {
         let p = corner_at(n);
-        let want = [(n as u64 + 2, 0.4), (n as u64 + 3, 0.4)];
         assert_eq!(p.corners, 1, "n={}", n);
-        assert_eq!(p.factors.len(), 2, "n={} {:?}", n, p.factors);
-        for (line, f) in want {
-            let got = p.factors.get(&line).copied().unwrap_or(-1.0);
-            assert!((got - f).abs() < 1e-9, "n={} line {} -> {}", n, line, got);
-        }
+        // both segments run at the corner feed: the arriving one on its own
+        // line (its last zone), the leaving one on the inserted point
+        assert!((seg(&p, n - 1) - 0.4).abs() < 1e-9, "n={} into: {:?}", n, p.factors);
+        assert!((seg(&p, n) - 0.4).abs() < 1e-9, "n={} out of: {:?}", n, p.factors);
+        // nothing per vertex: one factor and one deceleration point, wherever
+        // the corner sits in the file
+        assert_eq!(p.factors.len(), 1, "n={} {:?}", n, p.factors);
+        assert_eq!(p.inserts.len(), 2, "n={} {:?}", n, p.inserts);
     }
 }
 
 #[test]
 fn corner_straddling_line_5000_behaves_like_any_other() {
     let p = corner_at(4998);
-    assert!(p.factors.contains_key(&5000) && p.factors.contains_key(&5001));
+    assert!(line_feed(&p, 5000) < 1.0 && line_feed(&p, 5001) < 1.0);
     let small = corner_at(8);
     // identical relative decision, not merely a similar one
     assert_eq!(p.factors.values().copied().fold(9.0f64, f64::min),
@@ -494,7 +587,7 @@ fn a_jog_that_commits_depth_ends_the_run() {
 
     let (on, _, t_on) = run(text, false, true);
     let (off, _, t_off) = run(text, false, false);
-    assert_only_feeds_differ(&off, &on);
+    assert_same_geometry(&off, &on);
     assert_eq!(
         on.lines().filter(|l| l.contains(" G1") && l.contains(" F")).count(),
         0,
@@ -542,7 +635,7 @@ fn a_reversal_at_a_depth_committing_break_is_slowed_on_the_short_moves() {
     // The converter changes nothing but F: same moves, same coordinates.
     let (off, _, t_off) = run(tip, false, false);
     let (on, _, t_on) = run(tip, false, true);
-    assert_only_feeds_differ(&off, &on);
+    assert_same_geometry(&off, &on);
     assert!(t_on > t_off, "the reversal is slower: {} vs {}", t_on, t_off);
 }
 
@@ -583,7 +676,7 @@ fn a_tip_fillet_shorter_than_the_window_does_not_slow_the_row_it_touches() {
 
     let (on, _, t_on) = run(text, false, true);
     let (off, _, t_off) = run(text, false, false);
-    assert_only_feeds_differ(&off, &on);
+    assert_same_geometry(&off, &on);
     // The feed a printed line executes: an omitted F word means the last printed
     // F word is still modal.
     let feed_at = |needle: &str| -> f64 {
@@ -622,8 +715,19 @@ fn pure_z_line_never_carries_a_reduced_feed() {
     let text = "VEL 16667\nMOVEABS X0 Y0 Z0\nMOVEABS X10000 Y0 Z-100\n\
 MOVEABS X10000 Y10000 Z-100\nMOVEABS Z-500\nMOVEABS X10000 Y20000 Z-500\n";
     let (on, _, _) = run(text, false, true);
-    let z: Vec<&str> = on.lines().filter(|l| l.ends_with(" G1 Z-0.500 F1000")).collect();
-    assert_eq!(z.len(), 1, "the plunge runs at the base feed:\n{}", on);
+    // The plunge must run at the base feed — either printed on it or already
+    // modal from the corner line that precedes it; never at a corner feed.
+    let mut active = 0.0;
+    let mut plunge = None;
+    for l in on.lines() {
+        if let Some((_, f)) = l.rsplit_once(" F") {
+            active = f.parse().unwrap_or(active);
+        }
+        if l.split_whitespace().any(|t| t == "G1") && l.contains("Z-0.500") && !l.contains('X') {
+            plunge = Some(active);
+        }
+    }
+    assert_eq!(plunge, Some(1000.0), "the plunge runs at the base feed:\n{}", on);
     // base feed already in force, so the next cut carries no F at all
     let next = on.lines().find(|l| l.contains("X10.000 Y20.000")).unwrap();
     assert!(!next.contains(" F"), "{}", next);
@@ -657,7 +761,7 @@ fn corner_off_is_byte_identical_to_the_original_converter() {
 fn geometry_is_identical_with_and_without_corner_feed() {
     let (off, _, _) = run(ZIGZAG, false, false);
     let (on, logs, _) = run(ZIGZAG, false, true);
-    assert_only_feeds_differ(&off, &on);
+    assert_same_geometry(&off, &on);
     assert!(logs.iter().any(|l| l.starts_with("Corner feed reduction: 2 corner")));
 }
 
@@ -667,7 +771,7 @@ fn real_programs_keep_their_lines_and_coordinates() {
         let text = fixture(&format!("{}.isel", name));
         let (off, _, _) = run(&text, false, false);
         let (on, _, _) = run(&text, false, true);
-        assert_only_feeds_differ(&off, &on);
+        assert_same_geometry(&off, &on);
     }
 }
 
@@ -676,8 +780,7 @@ fn linearised_arcs_keep_their_geometry() {
     let text = fixture("sample.isel");
     let (off, _, _) = run(&text, false, false);
     let (on, _, _) = run(&text, false, true);
-    assert_eq!(g1_moves(&off), g1_moves(&on));
-    assert_only_feeds_differ(&off, &on);
+    assert_same_geometry(&off, &on);
 }
 
 #[test]
@@ -688,24 +791,22 @@ fn linearised_arc_after_a_corner_starts_at_base_feed() {
 MOVEABS X10000 Y10000 Z-1000\nCWABS X18000 Y10000 I14000 J10000\n";
     let (on, _, _) = run(text, false, true);
     let (off, _, _) = run(text, false, false);
-    assert_only_feeds_differ(&off, &on);
+    assert_same_geometry(&off, &on);
 
     let lines: Vec<&str> = on.lines().collect();
-    let corner = lines.iter().position(|l| l.contains("Y10.000")).unwrap();
-    assert_eq!(lines[corner - 1].matches(" F400").count(), 1, "corner line");
+    let line_at = |needle: &str| *lines.iter().find(|l| l.contains(needle)).unwrap();
+    // the block ending at the 90 deg corner runs at the corner feed
+    assert!(line_at("X10.000 Y0.000").ends_with(" F400"), "corner line: {}", line_at("X10.000 Y0.000"));
+    // the leaving leg restores the base feed before the arc starts
+    assert!(line_at("X10.000 Y10.000").ends_with(" F1000"), "{}", line_at("X10.000 Y10.000"));
     // The arc (r = 4 mm) carries its own factor, sqrt(4/15) = 0.52, printed
     // once on its first G1 line; the corner's F400 must not leak into it.
-    let first_arc = lines[corner + 1];
-    assert!(first_arc.contains(" G1 X"), "{}", first_arc);
-    assert!(
-        first_arc.ends_with(" F516"),
-        "arc runs at its own curvature feed: {}",
-        first_arc
-    );
-    assert_eq!(first_arc.matches(" F").count(), 1, "one F for the whole arc");
+    let first_arc = lines.iter().position(|l| l.ends_with(" F516")).unwrap();
+    assert!(lines[first_arc].contains(" G1 X"), "{}", lines[first_arc]);
+    assert_eq!(lines[first_arc].matches(" F").count(), 1, "one F for the whole arc");
     // every later arc line stays silent: the feed is already in force
     assert!(
-        lines[corner + 2..].iter().take(20).all(|l| !l.contains(" F")),
+        lines[first_arc + 1..].iter().take(20).all(|l| !l.contains(" F")),
         "no F per arc step"
     );
 }
@@ -772,8 +873,9 @@ fn corner_reduces_feed_and_restores_it() {
     let (_, _, t_off) = run(text, false, false);
     assert_eq!(on.matches(" F400").count(), 1, "one reduced F, no repeats");
     assert_eq!(on.matches(" F1000").count(), 2, "VEL + restore");
-    // 110 mm at the printed F400, then the restore line keeps the exact VEL feed
-    assert!((t_on - (110.0 / 400.0 + 40.0 / FEED)).abs() < 1e-9, "{}", t_on);
+    // Only the 2 mm zone on each side of the corner runs at the printed F400;
+    // the other 146 mm keep the exact VEL feed.
+    assert!((t_on - (146.0 / FEED + 4.0 / 400.0)).abs() < 1e-9, "{}", t_on);
     assert!((t_off - 150.0 / FEED).abs() < 1e-9, "{}", t_off);
 }
 
@@ -783,7 +885,8 @@ fn cycle_time_uses_the_effective_feed() {
     let (_, _, on) = run(text, false, true);
     let (_, _, off) = run(text, false, false);
     assert!((off - 200.0 / FEED).abs() < 1e-9, "{}", off);
-    assert!((on - (100.0 / 400.0 + 100.0 / 400.0)).abs() < 1e-9, "{}", on);
+    // 2 mm of slow zone on each side of the corner, 196 mm at the VEL feed
+    assert!((on - (196.0 / FEED + 4.0 / 400.0)).abs() < 1e-9, "{}", on);
 }
 
 #[test]
@@ -856,7 +959,7 @@ fn cli_keeps_its_flags() {
 
     let corners = String::from_utf8(out("corners", &["--corners"])).unwrap();
     let plain = String::from_utf8(plain).unwrap();
-    assert_only_feeds_differ(&plain, &corners);
+    assert_same_geometry(&plain, &corners);
     let reduced = |s: &str| {
         s.lines()
             .filter(|l| l.contains(" G1") && l.contains(" F"))
@@ -973,7 +1076,7 @@ fn dense_staircase_turns_are_reduced_not_flattened() {
     }
     let (on, _, _) = run(&prog(&pts), false, true);
     let (off, _, _) = run(&prog(&pts), false, false);
-    assert_only_feeds_differ(&off, &on);
+    assert_same_geometry(&off, &on);
     let fs = f_values(&on);
     assert!(fs.iter().all(|&v| v <= FEED + 0.5) && fs.iter().any(|&v| v < 1000.0), "{on}");
 }
@@ -1021,7 +1124,7 @@ fn u_turn_reduction_tracks_radius_and_survives_noise() {
 
     let (on, _, _) = run(&prog(&u_turn_pts(4.0, 60, 0.0, true)), false, true);
     let (off, _, _) = run(&prog(&u_turn_pts(4.0, 60, 0.0, true)), false, false);
-    assert_only_feeds_differ(&off, &on);
+    assert_same_geometry(&off, &on);
 }
 
 /// Long straights, a 90° corner, a tangent-blended r3 quarter arc and a 1 mm
@@ -1058,17 +1161,19 @@ fn mixed_path_reduces_features_and_recovers_full_feed() {
     // The 10 mm straight leaving the arc runs at full feed: accelerating away
     // from a turn needs no distance, and a fine step at the turn carries the
     // slow feed (see `raster_row_keeps_its_feed...`).
-    assert!((seg(&p, 11) - 1.0).abs() < 1e-9, "exit straight: {}", seg(&p, 11));
+    // The 10 mm straight leaving the arc keeps its whole-length feed: only the
+    // first 2 mm (the acceleration out of the arc) is at the arc's feed.
+    assert!((line_f(&p, 11) - 1.0).abs() < 1e-9, "exit straight: {}", line_f(&p, 11));
     assert!(seg(&p, 12) >= 0.98, "no feed recovery before the notch: {}", seg(&p, 12));
     for s in 13..=17 {
         assert!(seg(&p, s) <= 0.45, "notch segment {s}: {}", seg(&p, s));
     }
-    assert!((seg(&p, 18) - 1.0).abs() < 1e-9, "feed not restored after the notch");
-    assert!((seg(&p, 19) - 1.0).abs() < 1e-9, "feed not restored after the notch");
+    assert!((line_f(&p, 18) - 1.0).abs() < 1e-9, "feed not restored after the notch");
+    assert!((line_f(&p, 19) - 1.0).abs() < 1e-9, "feed not restored after the notch");
 
     let (on, _, _) = run(&prog(&pts), false, true);
     let (off, _, _) = run(&prog(&pts), false, false);
-    assert_only_feeds_differ(&off, &on);
+    assert_same_geometry(&off, &on);
     let fs = f_values(&on);
     assert!(fs.iter().all(|&v| v <= FEED + 0.5), "corner feature raised a feed: {on}");
     assert!(fs.iter().any(|&v| (v - 1000.0).abs() < 0.5), "output never restored base feed");
@@ -1098,13 +1203,16 @@ fn corner_after_a_vel_change_slows_relative_to_the_new_base() {
                 MOVEABS X38000 Y20000\n";
     let (on, _, _) = run(text, false, true);
     let (off, _, _) = run(text, false, false);
-    assert_only_feeds_differ(&off, &on);
+    assert_same_geometry(&off, &on);
     let fs = f_values(&on);
     for want in [400.0, 700.0, 800.0] {
         assert!(fs.iter().any(|v| (*v - want).abs() < 0.5), "{want} missing: {on}");
     }
     assert!(fs.iter().all(|&v| v <= 2000.0 + 0.5), "{on}");
-    assert_eq!(on.matches(" F2000").count(), 2, "the VEL line and the restore: {on}");
+    assert!(
+        on.matches(" F2000").count() >= 2,
+        "the VEL line and at least one restore: {on}"
+    );
 }
 
 
@@ -1176,6 +1284,7 @@ fn edited_parameters_are_clamped_to_survivable_values() {
         min_turn_deg: -5.0,
         spike_ratio: 0.1,
         ramp_max_seg_mm: -1.0,
+        decel_zone_mm: -3.0,
         ramp_mix: 9.0,
         arc_full_radius_mm: 0.0,
         profile: vec![(180.0, 2.0)],
@@ -1185,6 +1294,7 @@ fn edited_parameters_are_clamped_to_survivable_values() {
     assert!((1.0..=90.0).contains(&bad.min_turn_deg));
     assert!((1.0..=10.0).contains(&bad.spike_ratio));
     assert!(bad.ramp_max_seg_mm >= 0.0);
+    assert!(bad.decel_zone_mm >= 0.0);
     assert!((0.0..=1.0).contains(&bad.ramp_mix));
     assert!(bad.arc_full_radius_mm >= 0.05);
     // The profile gets its 0 deg head and 180 deg tail back and never rises
@@ -1457,7 +1567,7 @@ fn jittered_programs_only_ever_change_feeds() {
     ] {
         let (on, _, t_on) = run(&prog(&pts), false, true);
         let (off, _, t_off) = run(&prog(&pts), false, false);
-        assert_only_feeds_differ(&off, &on);
+        assert_same_geometry(&off, &on);
         let fs = f_values(&on);
         assert!(fs.iter().all(|&v| v <= FEED + 0.5), "{}: feed above base: {}", name, on);
         assert!(t_on >= t_off - 1e-9, "{}: reduced path faster", name);
@@ -1574,7 +1684,7 @@ fn corner_on_changes_only_feed_words_when_a_point_repeats() {
     let text = z_prog("MOVEABS X20000 Y0 Z0\n");
     let (off, _, _) = run(&text, false, false);
     let (on, _, _) = run(&text, false, true);
-    assert_only_feeds_differ(&off, &on);
+    assert_same_geometry(&off, &on);
     assert!(
         f_values(&on).iter().any(|f| *f < 999.0),
         "corner mode must still reduce the corner: {}",
@@ -1602,7 +1712,7 @@ fn the_move_parking_the_tool_over_a_dive_point_halves_its_feed() {
     assert_eq!(p.factors.len(), 1, "the halving rides once: {:?}", p.factors);
     let (on, _, t_on) = run(dive, false, true);
     let (off, _, t_off) = run(dive, false, false);
-    assert_only_feeds_differ(&off, &on);
+    assert_same_geometry(&off, &on);
     let park = on.lines().find(|l| l.contains("X2.500 Y0.000 Z0.000")).unwrap();
     assert!(park.contains(" F500"), "the approach halves: {}", park);
     assert!(
@@ -2004,8 +2114,7 @@ fn reversal_program_only_changes_feed_words() {
     let text = "VEL 16667\nMOVEABS X0 Y0 Z-1000\nMOVEABS X20000 Y0 Z-1000\nMOVEABS X18000 Y0 Z-1000\n";
     let (off, _, t_off) = run(text, false, false);
     let (on, _, t_on) = run(text, false, true);
-    assert_only_feeds_differ(&off, &on);
-    assert_eq!(g1_moves(&off).len(), g1_moves(&on).len());
+    assert_same_geometry(&off, &on);
     assert!(t_on > t_off, "the slowed reversal must cost time: {} vs {}", t_on, t_off);
     let feeds = f_values(&on);
     assert!(feeds.iter().any(|f| (*f - 1000.0 * 0.25).abs() < 1.0), "{:?}", feeds);
@@ -2054,7 +2163,7 @@ fn a_steep_xyz_scan_is_planned_in_3d_and_its_z_reversal_slows() {
     let text = prog3(&ridge(0.75));
     let (on, logs, t_on) = run(&text, false, true);
     let (off, _, t_off) = run(&text, false, false);
-    assert_only_feeds_differ(&off, &on);
+    assert_same_geometry(&off, &on);
     assert!(t_on > t_off, "slowing the reversal must cost time: {} vs {}", t_on, t_off);
     assert!(logs.iter().any(|l| l.contains("3D surface-scan mode")), "{:?}", logs);
 
@@ -2350,14 +2459,65 @@ fn raster_row_keeps_its_feed_when_a_fine_step_carries_the_turn() {
     }
     let p = analyze(&prog(&pts));
     assert!(p.corners >= 4, "row ends not classified: {}", p.corners);
+    let zone = CornerParams::default().decel_zone_mm;
     for s in 0..pts.len() - 1 {
         let len = (pts[s + 1].0 - pts[s].0).hypot(pts[s + 1].1 - pts[s].1);
-        if len > 1.0 {
-            assert_eq!(seg(&p, s), 1.0, "row {} of {} mm was slowed", s, len);
+        if len <= 1.0 {
+            continue;
         }
+        // A row is never slowed end to end: the slow stretch is one
+        // deceleration zone, at the row end where the turn is.
+        // An arriving zone (t near 1) slows the stretch after the point; a
+        // leaving zone (t near 0) slows the stretch before it.
+        let slow = match p.inserts.get(&(s as u64 + 3)).and_then(|v| v.first()) {
+            Some(i) => len * i.t.min(1.0 - i.t),
+            None => {
+                if line_feed(&p, s as u64 + 3) < 1.0 {
+                    len
+                } else {
+                    0.0
+                }
+            }
+        };
+        assert!(
+            slow <= zone + 1e-6,
+            "row {} of {} mm was slowed over {} mm",
+            s,
+            len,
+            slow
+        );
     }
     assert!(
         (1..pts.len() - 1).step_by(2).any(|s| seg(&p, s) < 1.0),
         "the step-overs at the row ends did not slow"
     );
+}
+
+#[test]
+fn zz_debug_plan() {
+    let mut pts = vec![(0.0, 0.0), (20.0, 0.0), (40.0, 0.0), (40.0, 15.0), (40.0, 30.0), (43.0, 30.0)];
+    for k in 1..=6 {
+        let a = k as f64 * 15.0f64.to_radians();
+        pts.push((43.0 + 3.0 * a.sin(), 33.0 - 3.0 * a.cos()));
+    }
+    pts.extend([
+        (56.0, 33.0),
+        (66.0, 33.0),
+        (67.0, 33.0),
+        (67.0, 34.0),
+        (68.0, 34.0),
+        (68.0, 33.0),
+        (78.0, 33.0),
+        (88.0, 33.0),
+        (98.0, 33.0),
+    ]);
+    let p = analyze(&prog(&pts));
+    let mut keys: Vec<u64> = p.factors.keys().copied().collect();
+    keys.sort_unstable();
+    println!("corners={} arcs={}", p.corners, p.arcs);
+    for k in keys {
+        let ins = p.inserts.get(&k).map(|v| v.iter().map(|i| ((i.p.0*1000.0).round()/1000.0, (i.p.1*1000.0).round()/1000.0, i.f, (i.t*1000.0).round()/1000.0)).collect::<Vec<_>>());
+        println!("line {} f={:.4} ins={:?}", k, p.factors[&k], ins);
+    }
+    println!("insert-only lines: {:?}", p.inserts.keys().filter(|k| !p.factors.contains_key(k)).collect::<Vec<_>>());
 }

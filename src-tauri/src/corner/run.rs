@@ -47,7 +47,7 @@
 
 use super::geometry::{segment_len, snap, step_turns, Path};
 use super::policy::{factor_with, radius_factor, CornerParams};
-use super::{CornerPlan, MIN_REDUCTION, TOL_MM};
+use super::{CornerPlan, InsertPoint, MIN_REDUCTION, TOL_MM};
 
 /// The move that parks the tool over a dive point runs at half feed: a pass
 /// must not enter a Z plunge at full speed. Only that one line, and only
@@ -56,6 +56,36 @@ use super::{CornerPlan, MIN_REDUCTION, TOL_MM};
 /// for the arrival at the dive point. The dive itself stays at the plunge
 /// feed the converter times in 3D.
 pub(super) const PLUNGE_PRE_FEED: f64 = 0.5;
+
+/// The point that gives a deceleration zone a block boundary: a feed can only
+/// change at a block boundary, so a segment longer than `zone` gets one point
+/// `zone` away from its corner. `at_end` = the point sits before the segment's
+/// end (the stretch arriving at the corner), otherwise after its start (the
+/// stretch leaving the corner). `f` is the feed of the stretch that ends there.
+/// The point is interpolated on the segment itself: the path is unchanged.
+///
+/// A segment at most `zone` long gets nothing — it is already short enough to
+/// carry the corner feed from end to end.
+pub(super) fn zone_insert(
+    a: (f64, f64, f64),
+    b: (f64, f64, f64),
+    at_end: bool,
+    zone: f64,
+    f: f64,
+) -> Option<InsertPoint> {
+    let d = [b.0 - a.0, b.1 - a.1, b.2 - a.2];
+    let len = d[0].hypot(d[1]).hypot(d[2]);
+    // A plunge has no XY direction and no corner: never insert on one.
+    if zone <= 0.0 || len <= zone + TOL_MM || d[0].hypot(d[1]) <= TOL_MM {
+        return None;
+    }
+    let t = if at_end { 1.0 - zone / len } else { zone / len };
+    Some(InsertPoint {
+        p: (a.0 + d[0] * t, a.1 + d[1] * t, a.2 + d[2] * t),
+        f,
+        t,
+    })
+}
 
 /// One continuous machining run (XY, or XYZ in scan mode). `pts[0]` is the
 /// position before the first cutting move, so `lines[s]` is the input line of
@@ -182,10 +212,11 @@ impl Group {
         let p = Path::new(snap(&pts, d3), cp.window_mm, d3);
         let turns = Turns::measure(&p, cp);
         let mut factors = vec![1.0f64; lines.len()];
+        let mut inserts: Vec<Vec<InsertPoint>> = vec![Vec::new(); lines.len()];
         let mut rounded = vec![false; p.g.len()];
 
         apply_rounded_chains(&p, &pts, cp, &turns, &mut rounded, &mut factors, plan);
-        apply_sharp_corners(&p, &pts, cp, &turns, &rounded, &mut factors, plan);
+        apply_sharp_corners(&p, &pts, cp, &turns, &rounded, &mut factors, &mut inserts, plan);
         apply_curve_sections(&p, &pts, cp, &turns, &mut factors, plan);
 
         for (s, f) in factors.iter().enumerate() {
@@ -195,6 +226,13 @@ impl Group {
                 let e = plan.factors.entry(lines[s]).or_insert(1.0);
                 *e = e.min(*f);
             }
+        }
+        for (s, list) in inserts.iter_mut().enumerate() {
+            if list.is_empty() {
+                continue;
+            }
+            list.sort_by(|a, b| a.t.total_cmp(&b.t));
+            plan.inserts.entry(lines[s]).or_default().extend(list.drain(..));
         }
     }
 }
@@ -271,6 +309,7 @@ fn apply_sharp_corners(
     turns: &Turns,
     rounded: &[bool],
     factors: &mut [f64],
+    inserts: &mut [Vec<InsertPoint>],
     plan: &mut CornerPlan,
 ) {
     let d3 = p.d3;
@@ -294,14 +333,9 @@ fn apply_sharp_corners(
             continue;
         }
         // A turn with a step shorter than the analysis window beside it sits in
-        // a dense feature (a raster step-over, a tip): that step carries the
-        // slow feed and the long run next to it keeps its own, or a whole
-        // raster row runs at corner speed for a turn at its very end. A corner
-        // between ordinary segments has no such carrier, so both take the
-        // factor (a segment is never split; that is the only way to arrive at
-        // the corner slowly).
-        let fine = |l: f64| l > TOL_MM && l < cp.window_mm;
-        let dense = fine(segment_len(pts, i - 1, d3)) || fine(segment_len(pts, i, d3));
+        // a dense feature (a raster step-over, a tip): the short step carries the
+        // slow feed, and the long run next to it is split at its deceleration
+        // zone instead of running a whole raster row at corner speed.
         plan.corners += 1;
         // The two segments meeting at the corner run at the corner feed; the
         // segments one further out climb back toward full feed by ramp_mix, so
@@ -317,10 +351,38 @@ fn apply_sharp_corners(
                 continue;
             }
             let s = s as usize;
-            if !cp.short_seg(segment_len(pts, s, d3)) && (ramp || dense) {
+            let len = segment_len(pts, s, d3);
+            let at_end = s as isize == i as isize - 1;
+            if cp.short_seg(len) {
+                factors[s] = factors[s].min(w);
                 continue;
             }
-            factors[s] = factors[s].min(w);
+            // A long segment cannot run a corner feed from end to end: that is
+            // metres of straight slowed for a turn at its tip. It gets the
+            // corner feed only across its deceleration zone, which needs a
+            // block boundary — the point inserted here. The ramp slots of a long
+            // segment get nothing (as before): the feed returns in one step.
+            if ramp {
+                continue;
+            }
+            // Zone off: the old rule, a corner between two ordinary segments
+            // slows both end to end, but next to a fine step it slows neither.
+            let fine = |l: f64| l > TOL_MM && l < cp.window_mm;
+            if cp.decel_zone_mm <= 0.0
+                && (fine(segment_len(pts, i - 1, d3)) || fine(segment_len(pts, i, d3)))
+            {
+                continue;
+            }
+            // The arriving side keeps the corner feed on its own line (the last
+            // zone); the leaving side gives it to the inserted point instead, so
+            // the rest of that segment returns to full feed.
+            let ins = zone_insert(pts[s], pts[s + 1], at_end, cp.decel_zone_mm, if at_end { 1.0 } else { w });
+            if at_end || ins.is_none() {
+                factors[s] = factors[s].min(w);
+            }
+            if let Some(ins) = ins {
+                inserts[s].push(ins);
+            }
         }
     }
 }
