@@ -90,6 +90,14 @@ Detection map — use it before "fixing" a missing slowdown:
   error box names it.
 - Keep the startup log (`%TEMP%\ISEL_to_Gcode_startup.log`), the panic hook and the error
   box; on a machine where the window never appears, they are the only evidence.
+- The preview classifies a block by the **feed in force**, never by the block's own F
+  word: F is modal, and the converter writes a reduced F only when the value changes
+  (a linearised arc on its first line only, `corner_feed` on change), so one F word
+  stands for a whole slowed region. `gcode.rs` tracks the last written F as `modal`;
+  `base` (the VEL line) stays the reference a reduced feed is judged against. Falling
+  back to `base` for a block without an F word paints a slowed arc or corner zone as
+  full-feed cut — measure the Slow/Cut block split on a real corner-on program, not a
+  screenshot.
 - Define colours in two places: the toolpath palette is the `COLOR_*` constants in
   `preview.rs`, packed into the payload header as normalized RGB (the page paints them
   verbatim and adds nothing of its own except the grid label color, which mirrors

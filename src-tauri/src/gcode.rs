@@ -124,6 +124,13 @@ pub fn parse_gcode(path: &str) -> Result<GcodeParsed, String> {
     // Base feed: the F the converter writes on its own line when the VEL
     // changes. A G1 block printing a lower F is a corner-reduction block.
     let mut base: Option<f64> = None;
+    // The feed actually in force. F is modal on the controller, so a block with
+    // no F of its own runs at the last one written: a corner reduction printed
+    // on the first line of a linearised arc keeps the whole arc (and every
+    // block until an F restores it) at the reduced feed — those blocks are cut
+    // at the reduced speed, so they are slow rows in the preview, not full-feed
+    // cuts. `base` alone would paint only the block that carries the F word.
+    let mut modal: Option<f64> = None;
     for line in raw.lines() {
         let line = line.trim();
         if line.is_empty() { continue; }
@@ -141,6 +148,9 @@ pub fn parse_gcode(path: &str) -> Result<GcodeParsed, String> {
         let f_word = re(r"F(\d+(?:\.\d+)?)")
             .captures(&ln)
             .and_then(|c| c[1].parse::<f64>().ok());
+        if let Some(f) = f_word {
+            modal = Some(f); // any written F is the feed in force from here on
+        }
         let Some(g) = re(r"^G(\d+)(.?)").captures(&ln) else {
             // No motion on this line: an `F` here is the feed in force.
             if let Some(f) = f_word {
@@ -168,10 +178,10 @@ pub fn parse_gcode(path: &str) -> Result<GcodeParsed, String> {
             push(Mt::Rapid, cx, cy, cz);
             push(Mt::Rapid, nx, ny, nz);
         } else if is_g1 {
-            // This block runs at the F it prints, else at the feed in force; a
-            // value below the base one is a corner feed reduction and is
-            // painted green in the preview.
-            let f = f_word.or(base).unwrap_or(0.0);
+            // This block runs at the feed in force (its own F, else the last
+            // one written); a value below the base one is a corner feed
+            // reduction and is painted green in the preview.
+            let f = modal.unwrap_or(0.0);
             let mt = match base {
                 Some(b) if f < b - 0.5 => Mt::Slow,
                 _ => Mt::Cut,

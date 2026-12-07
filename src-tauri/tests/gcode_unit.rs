@@ -139,19 +139,22 @@ fn near(a: (f64, f64), b: (f64, f64), tol: f64) -> bool {
     assert_eq!((f.counts.rapid, f.counts.cut, f.counts.arc), (2, 2, 0));
 }
 
-/// A G1 block printing a feed below the base one is a corner-reduction block
-/// and is drawn green; the reduced value applies to that block only, so the
-/// next block without its own F is a normal cut again.
+/// F is modal on the controller: a block that prints no F runs at the last one
+/// written. A corner-reduced feed is therefore still in force on the blocks
+/// that follow it — a linearised arc prints its reduced F on the first line
+/// only and the whole arc runs slow — and only a written F returns to base.
 #[test]
-fn reduced_feed_blocks_are_their_own_move_type() {
+fn reduced_feed_stays_in_force_until_an_f_is_written() {
     let g = parse_str(
         "N00001 G0 Z5.000\nN00002 F1500\nN00003 G1 X10.000 Y0.000\n\
-         N00004 G1 X20.000 Y0.000 F375\nN00005 G1 X30.000 Y0.000\n",
+         N00004 G1 X20.000 Y0.000 F375\nN00005 G1 X30.000 Y0.000\n\
+         N00006 G1 X40.000 Y0.000 F1500\nN00007 G1 X50.000 Y0.000\n",
         "slowfeed",
     );
     let kinds: Vec<(Mt, usize)> = g.groups.iter().map(|(m, p)| (*m, p.len())).collect();
-    // rapid (2), cut (2), slow (2), cut (2) - the reduced block splits the run
-    assert_eq!(kinds, vec![(Mt::Rapid, 2), (Mt::Cut, 2), (Mt::Slow, 2), (Mt::Cut, 2)]);
-    // the stats bar still counts every cutting vertex as CUT (6 of them)
-    assert_eq!(g.counts.cut, 6);
+    // rapid (2), cut (2), slow (4: the reduced block and the one inheriting
+    // its F), cut (4: the restore and the block after it)
+    assert_eq!(kinds, vec![(Mt::Rapid, 2), (Mt::Cut, 2), (Mt::Slow, 4), (Mt::Cut, 4)]);
+    // the stats bar still counts every cutting vertex as CUT (10 of them)
+    assert_eq!(g.counts.cut, 10);
 }
