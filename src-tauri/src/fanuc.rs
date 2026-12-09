@@ -9,19 +9,22 @@
 //   1. Translated into ISEL: G0/G1 motion, G2/G3 arcs (constant Z), F,
 //      M03/M04/M05 spindle (RPM and order preserved), M02/M30 program end
 //      (the engine's own M05/M30 footer).
-//   2. Passed through verbatim (`@` lines, emitted with an N number in source
-//      order): G43/G49 with H, G53 (one block, machine coordinates), G54-G59.9,
-//      Tn M06, M00/M01, M07/M08/M09, M32/M64/M65 with P.
+//   2. Recognized, validated, then DROPPED: G43/G49 with H, G53 blocks (with
+//      their machine-coordinate motion), G54-G59.9, Tn M06, M00/M01,
+//      M07/M08/M09, M32/M64/M65 with P, and the G28/G30 home runs. The ISEL
+//      stream carries none of these and the ISEL conversion emits none of them,
+//      so the import format must never change the content of the converted
+//      program: tool table, offset table, tool length, coolant, stops and
+//      homing are machine-side setup the operator supplies. Only a broken
+//      block (H without G43, a T that never reaches M6, an M64 without P)
+//      still fails the conversion. Motion riding on a dropped line is work
+//      coordinates and is translated — except in a G53 block, whose words are
+//      machine coordinates and never enter the position the modal moves build on.
 //   3. Rejected with the source line and the exact block: anything whose meaning
 //      the converter cannot preserve — G18/G19 planes, G20 inch, G26/G27 RTCP,
 //      G38.2 probing, G41/G42 cutter compensation, G61/G64, G73/G81-G89 cycles,
 //      G91, G92/G92.x, G93, G95, G04, G10, G98/G99, M97/M98/M99 subprograms,
 //      helical arcs, unknown G/M words and unknown letters.
-//
-// A home run (G28/G30) is never part of the output program: before the first
-// cutting move and after the last one it is dropped, and between cutting moves it
-// is an error, because the converter cannot place a machine home move inside its
-// absolute work-coordinate stream.
 //
 // shortcut: one spindle, XY plane, mm, absolute only; upgrade to per-operation
 // state when a real multi-spindle, inch or incremental export appears.
@@ -191,17 +194,6 @@ fn axis_word(out: &mut String, letter: char, v_mm: f64) {
     out.push_str(&format!(" {}{:.0}", letter, (v_mm * 1000.0).round()));
 }
 
-/// A pass-through block: `@` marks a G-code line the engine writes verbatim with
-/// an N number. Used for commands whose Logosol meaning the ISEL stream cannot
-/// carry; the numbers stay in mm, exactly as the post programmed them.
-fn pass(out: &mut Vec<String>, code: &str) {
-    out.push(format!("@{}", code));
-}
-
-fn mm_word(out: &mut String, letter: char, v: f64) {
-    out.push_str(&format!(" {}{:.3}", letter, v));
-}
-
 /// Tool slots and output numbers are whole numbers in the controller's tables.
 fn whole(v: f64) -> Option<i64> {
     if v.fract() == 0.0 && v >= 0.0 {
@@ -220,8 +212,9 @@ fn g_label(g: f64) -> String {
     }
 }
 
-/// Rewrite a Fanuc-dialect program into ISEL command lines ("\n"-joined), the
-/// exact lines the engine then converts, plus `@`-marked pass-through blocks.
+/// Rewrite a Fanuc-dialect program into ISEL command lines ("\n"-joined): the
+/// exact command stream an equivalent ISEL file would give the engine, with the
+/// machine-side blocks of header category 2 validated and dropped.
 /// Errors name the 1-based source line and quote the block.
 pub fn rewrite_to_isel(text: &str) -> Result<String, String> {
     rewrite_to_isel_with_ratio(text, crate::convert::VEL_RATIO)
@@ -239,21 +232,6 @@ pub fn rewrite_to_isel_with_ratio(text: &str, vel_ratio: f64) -> Result<String, 
     let mut last_style_ij = true;
     let mut abs_ij = false; // G90.1 makes I/J an absolute center instead
     let mut last_rpm: Option<f64> = None;
-    // A cutting move has been emitted: a home run from here on is either the
-    // program's last block or a mid-program one.
-    let mut cut_seen = false;
-    // A home run seen after cutting started. Any later cutting move makes it a
-    // mid-program home run, which the converter cannot place; at the program's
-    // end it is dropped.
-    let mut pending_home: Option<(usize, String)> = None;
-    // Per-axis work-coordinate validity. A G53 block leaves the work value of
-    // every axis it moved unknowable, and so does activating a different
-    // G54-G59.9 offset (no axis carries work meaning under another system
-    // without the machine's offset table, which this converter never sees).
-    // Only an absolute command of the axis itself restores it; an arc may
-    // read only established coordinates.
-    let (mut x_ok, mut y_ok, mut z_ok) = (true, true, true);
-    let mut active_wcs: Option<f64> = None;
     // A T word on a block of its own (Fanuc's preselect) waits for the M6 that
     // spends it; a selection that never reaches an M6 is an error at the end.
     let mut pending_tool: Option<(f64, usize)> = None;
@@ -271,12 +249,9 @@ pub fn rewrite_to_isel_with_ratio(text: &str, vel_ratio: f64) -> Result<String, 
         let err = |m: String| format!("Fanuc line {}: {} [{}]", line_no, m, line.trim());
 
         // Pre-scan: a homing return (G28/G30) is not a word the loop may read —
-        // the G91 a post puts on the same line must not reach its error arm, and
-        // the block's axes are homing targets, not part geometry.
+        // it is positioning outside the part geometry, so it is dropped whole,
+        // and the G91 a post puts on the same line must not reach its error arm.
         if w.iter().any(|(l, v)| *l == 'G' && (*v == 28.0 || *v == 30.0)) {
-            if cut_seen && pending_home.is_none() {
-                pending_home = Some((line_no, line.clone()));
-            }
             continue;
         }
 
@@ -284,8 +259,6 @@ pub fn rewrite_to_isel_with_ratio(text: &str, vel_ratio: f64) -> Result<String, 
         let (mut gi, mut gj, mut gr, mut gf) = (None, None, None, None);
         let mut gh: Option<f64> = None;
         let mut g43 = false;
-        let mut g49 = false;
-        let mut g5x: Option<f64> = None;
         let mut g53 = false;
         let mut program_end = false;
         // M words land here in source order; the engine writes them after the
@@ -307,12 +280,15 @@ pub fn rewrite_to_isel_with_ratio(text: &str, vel_ratio: f64) -> Result<String, 
                 'R' => gr = Some(*v),
                 'F' => gf = Some(*v),
                 'S' | 'T' | 'P' => {} // consumed with their M word
-                'H' => gh = Some(*v), // consumed by G43
+                'H' => gh = Some(*v), // validated by G43, then dropped
                 'M' => {
                     let m = whole(*v).ok_or_else(|| err(format!("M{} is not a whole number", v)))?;
                     match m {
-                        0 => aux.push("@M00".to_string()),
-                        1 => aux.push("@M01".to_string()),
+                        // machine-side: recognized so a documented word is never a
+                        // "not supported" error, but dropped without reaching the
+                        // output — the ISEL stream cannot state them and the ISEL
+                        // conversion emits none.
+                        0 | 1 | 7 | 8 | 9 => {}
                         2 | 30 => program_end = true,
                         3 | 4 => {
                             let rpm = spindle_rpm
@@ -327,26 +303,24 @@ pub fn rewrite_to_isel_with_ratio(text: &str, vel_ratio: f64) -> Result<String, 
                         5 => aux.push("SPINDLE STOP".to_string()),
                         6 => {
                             // "M06 T1" and a post that writes "T1" then "M06" on
-                            // the next block both reach the documented M6 Tn form.
+                            // the next block both reach this pairing check; the
+                            // change belongs to the machine's tool table, so it
+                            // is validated but never emitted.
                             let t = tool.or(pending_tool.map(|(v, _)| v));
-                            let n = t
-                                .and_then(whole)
+                            t.and_then(whole)
                                 .ok_or_else(|| err("M6 tool change without a T word".to_string()))?;
-                            // The machine's own tool table must hold this slot
-                            // with its Get/Put sequence; nothing is invented here.
-                            aux.push(format!("@T{} M06", n));
                             saw_m6 = true;
                             pending_tool = None;
                         }
-                        7 => aux.push("@M07".to_string()),
-                        8 => aux.push("@M08".to_string()),
-                        9 => aux.push("@M09".to_string()),
                         32 | 64 | 65 => {
+                            // machine outputs/parameters: the P number is checked
+                            // (a post that forgot it is broken), the block itself
+                            // never reaches the output.
                             let name = if m == 32 { "M32" } else if m == 64 { "M64" } else { "M65" };
                             let p = p_word.ok_or_else(|| err(format!("{} needs a P word", name)))?;
-                            let n = whole(p)
-                                .ok_or_else(|| err(format!("{} P{} is not an output/parameter number", name, p)))?;
-                            aux.push(format!("@{} P{}", name, n));
+                            whole(p).ok_or_else(|| {
+                                err(format!("{} P{} is not an output/parameter number", name, p))
+                            })?;
                         }
                         97 | 98 | 99 => {
                             return Err(err(format!(
@@ -369,12 +343,14 @@ pub fn rewrite_to_isel_with_ratio(text: &str, vel_ratio: f64) -> Result<String, 
                         80.0 => modal = Modal::None,
                         // state the engine header already sets, or that means
                         // "as produced": nothing to rewrite. G40 cancels a
-                        // compensation this converter never applies.
-                        17.0 | 21.0 | 40.0 | 90.0 | 94.0 => {}
+                        // compensation this converter never applies; the header's
+                        // G49 already cancels a tool length it never applies.
+                        17.0 | 21.0 | 40.0 | 49.0 | 90.0 | 94.0 => {}
                         43.0 => g43 = true,
-                        49.0 => g49 = true,
                         53.0 => g53 = true,
-                        54.0..=59.9 => g5x = Some(g),
+                        // the offset select only names the machine's offset
+                        // table, which the converter neither holds nor needs.
+                        54.0..=59.9 => {}
                         90.1 => abs_ij = true,
                         91.1 => abs_ij = false,
                         20.0 => return Err(err("G20 inch programming: export in mm".to_string())),
@@ -451,7 +427,7 @@ pub fn rewrite_to_isel_with_ratio(text: &str, vel_ratio: f64) -> Result<String, 
             last_rpm = spindle_rpm;
         }
         // A T word on a block of its own selects the tool the next M6 changes
-        // to; the documented change form is still the M6 block it feeds.
+        // to; the pairing is checked even though the change itself is dropped.
         if let Some(t) = tool {
             if !saw_m6 {
                 if whole(t).is_none() {
@@ -483,78 +459,23 @@ pub fn rewrite_to_isel_with_ratio(text: &str, vel_ratio: f64) -> Result<String, 
             return Err(err("partial I/J arc pair".to_string()));
         }
         let arc_words = gi.is_some() || gr.is_some();
-        let cutting = moved || (arc_words && matches!(modal, Modal::Cw | Modal::Ccw));
-        // A cutting move after a home run makes that home run mid-program.
-        if cutting && matches!(modal, Modal::Cut | Modal::Cw | Modal::Ccw) {
-            if let Some((home_line, home_text)) = pending_home.take() {
-                return Err(format!(
-                    "Fanuc line {}: G28/G30 machine home run sits between cutting moves and cannot be preserved [{}]",
-                    home_line, home_text
-                ));
-            }
-        }
 
-        // State words the ISEL stream cannot express go out in front of the
-        // block's motion, so the offset/reference is in force when it runs.
-        if let Some(g) = g5x {
-            pass(&mut out, &format!("G{}", g_label(g)));
-            // Activating another offset relocates the current physical point
-            // in work coordinates: nothing the converter tracked survives.
-            // Restating the active offset changes nothing and must not.
-            if active_wcs.replace(g) != Some(g) {
-                x_ok = false;
-                y_ok = false;
-                z_ok = false;
-            }
-        }
+        // G43 names a slot in the machine's tool-length table. The number is
+        // checked (a G43 without a real H slot is a broken post), then the block
+        // is dropped like every other machine-side word.
         if g43 {
             let h = gh.ok_or_else(|| err("G43 without an H word: the tool-length offset cannot be guessed".to_string()))?;
             let n = whole(h).ok_or_else(|| err(format!("H{} is not a tool number", h)))?;
             if n == 0 {
                 return Err(err("G43 H0: no tool is named, so no offset can be applied".to_string()));
             }
-            pass(&mut out, &format!("G43 H{}", n));
-        }
-        if g49 {
-            pass(&mut out, "G49");
         }
 
         if g53 {
-            // One block, machine coordinates, never a FASTABS/MOVEABS: the
-            // machine point is not a work-coordinate point, and G53 is not modal.
-            if matches!(modal, Modal::Cw | Modal::Ccw) {
-                return Err(err("G53 with an arc: only G0/G1 machine moves are documented".to_string()));
-            }
-            if moved {
-                let word = match modal {
-                    Modal::Rapid => "G0",
-                    Modal::Cut => "G1",
-                    _ => return Err(err("G53 without a G0/G1 motion mode".to_string())),
-                };
-                let mut l = format!("G53 {}", word);
-                if let Some(v) = gx {
-                    mm_word(&mut l, 'X', v);
-                }
-                if let Some(v) = gy {
-                    mm_word(&mut l, 'Y', v);
-                }
-                if let Some(v) = gz {
-                    mm_word(&mut l, 'Z', v);
-                }
-                pass(&mut out, &l);
-                // The machine moved those axes outside the work system; the
-                // values the converter tracked are no longer their work
-                // coordinates. Axes this block did not name are untouched.
-                if gx.is_some() {
-                    x_ok = false;
-                }
-                if gy.is_some() {
-                    y_ok = false;
-                }
-                if gz.is_some() {
-                    z_ok = false;
-                }
-            }
+            // One block of machine coordinates (Logosol documents G53 per block,
+            // not modal): dropped with its motion. A machine point is not part
+            // geometry, so its words must never update the work position the
+            // following absolute moves and arcs build on.
         } else {
             match modal {
                 Modal::Rapid if moved => {
@@ -562,17 +483,14 @@ pub fn rewrite_to_isel_with_ratio(text: &str, vel_ratio: f64) -> Result<String, 
                     if let Some(v) = gx {
                         axis_word(&mut l, 'X', v);
                         x = v;
-                        x_ok = true;
                     }
                     if let Some(v) = gy {
                         axis_word(&mut l, 'Y', v);
                         y = v;
-                        y_ok = true;
                     }
                     if let Some(v) = gz {
                         axis_word(&mut l, 'Z', v);
                         z = v;
-                        z_ok = true;
                     }
                     out.push(l);
                 }
@@ -581,49 +499,22 @@ pub fn rewrite_to_isel_with_ratio(text: &str, vel_ratio: f64) -> Result<String, 
                     if let Some(v) = gx {
                         axis_word(&mut l, 'X', v);
                         x = v;
-                        x_ok = true;
                     }
                     if let Some(v) = gy {
                         axis_word(&mut l, 'Y', v);
                         y = v;
-                        y_ok = true;
                     }
                     if let Some(v) = gz {
                         axis_word(&mut l, 'Z', v);
                         z = v;
-                        z_ok = true;
                     }
                     out.push(l);
-                    cut_seen = true;
                 }
                 Modal::Cw | Modal::Ccw if moved || arc_words => {
                     let cw = matches!(modal, Modal::Cw);
-                    // The arc's start point feeds its I/J centre and (in R
-                    // mode) the endpoint solve: an axis the G53 move or the
-                    // offset switch invalidated is not re-established by the
-                    // block's own words, which name the ENDPOINT.
-                    if !x_ok || !y_ok {
-                        let lost = if !x_ok && !y_ok {
-                            "X and Y"
-                        } else if !x_ok {
-                            "X"
-                        } else {
-                            "Y"
-                        };
-                        return Err(err(format!(
-                            "arc start position unknown: {} was not re-established after the machine-coordinate move or work-offset change",
-                            lost
-                        )));
-                    }
                     // The ISEL arc is planar in XY: a Z that changes along the
                     // helix has no NCP equivalent, so it is refused, not guessed.
                     if let Some(v) = gz {
-                        if !z_ok {
-                            return Err(err(
-                                "arc start position unknown: Z was not re-established, so the arc's Z cannot be checked against the start height"
-                                    .to_string(),
-                            ));
-                        }
                         if (v - z).abs() > 1e-9 {
                             return Err(err(format!(
                                 "helical arc: endpoint Z{} differs from the arc's start Z{}; the converter interpolates XY only",
@@ -667,7 +558,6 @@ pub fn rewrite_to_isel_with_ratio(text: &str, vel_ratio: f64) -> Result<String, 
                     if let Some(v) = gz {
                         z = v;
                     }
-                    cut_seen = true;
                 }
                 Modal::None if moved => return Err(err("coordinates before any motion command".to_string())),
                 _ => {}

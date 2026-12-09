@@ -41,13 +41,12 @@ fn convert(src: &str, arc: bool) -> (String, f64) {
 }
 
 // ── rewrite: hand-computed expectation (each line maps one command) ─────────
+// N0003 T01 M06, N0005 G54 and N0007's G43 H01 are machine-side setup: they
+// are validated and dropped, so they contribute no line to the stream.
 #[test] fn rewrite_matches_hand_computed_isel() {
     let want = [
-        "@T1 M06",                         // N0003 tool change, preserved verbatim
         "SPINDLE CW RPM1200",              // N0004 S+M03
-        "@G54",                            // N0005 work offset, preserved verbatim
         "FASTABS X25000 Y20000",           // N0006 G90 G00 X Y
-        "@G43 H1",                         // N0007 tool-length offset + H, preserved
         "FASTABS Z5000",                   // N0007 G43 Z.. H.. rides modal G0
         "VEL 4166.6750",                   // N0008 F250. -> 250 * VEL_RATIO
         "MOVEABS Z-1500",                  // N0008 G01 Z-1.5
@@ -66,16 +65,13 @@ fn convert(src: &str, arc: bool) -> (String, f64) {
     assert_eq!(rewrite_to_isel(FIX).unwrap(), want);
 }
 
-// ── parity: the Fanuc rewrite converts to the same program as the ISEL text ──
-// Only the translated commands take part: the fixture's tool change, work
-// offset and tool-length offset have no ISEL equivalent (they pass through as
-// G-code), so they are covered by their own tests below.
+// ── contract: the import format never changes the export's content ──────────
+// The whole fixture takes part: its tool change, work offset and tool-length
+// offset are dropped as machine-side setup, so the Fanuc program must convert
+// byte-identically (and with the same cycle time) to the ISEL text that its
+// motions imply — exactly what a Fanuc-free export would look like.
 #[test] fn fanuc_input_converts_identical_to_isel_equivalent() {
-    // the fixture without N0003 T01 M06, N0005 G54 and N0007's G43 H01
-    let fanuc = "O0002\nN0001 G17 G21 G40 G80\nN0004 S1200 M03\nN0006 G90 G00 X25. Y20.\n\
-        N0007 Z5.\nN0008 G01 Z-1.5 F250.\nN0009 X20. Z-1.75\nN0010 Y15.\nN0011 F500.\n\
-        N0012 X15. Y10.\nN0013 G02 X15. Y20. R5.\nN0014 G01 X10.\n\
-        N0015 G03 X5. Y15. I0. J-5.\nN0016 G00 Z5.\nN0017 X5. Y5.\nN0020 M30\n";
+    let fanuc = FIX;
     let isel = "IMF_PBL_V1.0 - TEST\nPLANE XY\nSPINDLE CW RPM1200\nFASTABS X25000 Y20000\n\
         FASTABS Z5000\nVEL 4166.6750\nMOVEABS Z-1500\nMOVEABS X20000 Z-1750\nMOVEABS Y15000\n\
         VEL 8333.3500\nMOVEABS X15000 Y10000\nCWABS X15000 Y20000 I15000 J15000\nMOVEABS X10000\n\
@@ -124,173 +120,78 @@ fn must_err(src: &str, needle: &str) {
 }
 
 #[test]
-fn tool_preselect_on_its_own_block_reaches_the_change() {
-    // Fanuc posts write "T1" then "M06" on the next line as often as "T1 M06"
+fn tool_preselect_pairing_is_checked_but_the_change_is_dropped() {
+    // Fanuc posts write "T1" then "M06" on the next line as often as "T1 M06";
+    // the pairing still errors (see the unknown_words test), but the tool
+    // belongs to the machine's table and never appears in the stream.
     let got = rewrite_to_isel("O1\nG00 X0.\nT1\nM06\nG01 X1. F100.\nM30\n").unwrap();
-    assert!(got.contains("@T1 M06"), "{}", got);
-    // and the change still happens before the cut that follows it
-    assert!(got.find("@T1 M06").unwrap() < got.find("MOVEABS X1000").unwrap(), "{}", got);
+    assert_eq!(got, "FASTABS X0\nVEL 1666.6700\nMOVEABS X1000");
 }
 
 // ── Stage 1A: motion / coordinate commands ──────────────────────────────────
-#[test] fn g53_is_one_machine_block_and_the_next_move_is_work_absolute() {
+#[test]
+fn g53_machine_block_is_dropped_with_its_motion() {
     let got = rewrite_to_isel(
         "O1\nG54\nG90 G00 X10. Y10.\nG53 G0 X145. Y24.\nG1 X12. Z10.5 F300.\nG0 X0. Y0.\nM30\n",
     ).unwrap();
-    let lines: Vec<&str> = got.lines().collect();
-    assert_eq!(lines[0], "@G54");
-    assert_eq!(lines[1], "FASTABS X10000 Y10000");
-    // machine coordinates stay machine coordinates, in one block, never FASTABS
-    assert_eq!(lines[2], "@G53 G0 X145.000 Y24.000");
-    // the following move is a normal work-coordinate move again
-    assert_eq!(lines[3], "VEL 5000.0100");
-    assert_eq!(lines[4], "MOVEABS X12000 Z10500");
-    assert_eq!(lines[5], "FASTABS X0 Y0");
-    // exactly one G53 in the output: it must not become modal
-    assert_eq!(got.matches("G53").count(), 1);
+    // the machine point is not part geometry: the block goes, its coordinates
+    // never enter the work stream, and the G54 line leaves no trace either
+    assert_eq!(got, "FASTABS X10000 Y10000\nVEL 5000.0100\nMOVEABS X12000 Z10500\nFASTABS X0 Y0");
+    assert!(!got.contains("G53") && !got.contains("145") && !got.contains('@'), "{}", got);
 }
 
-#[test] fn g53_arc_is_rejected() {
-    must_err("G00 X0. Y0.\nG53 G2 X5. Y5. R5.", "G53 with an arc");
-}
-
-#[test] fn g53_output_keeps_the_following_move_distinct() {
+#[test]
+fn g53_never_reaches_the_output_program() {
     let (ngc, _) = convert("O1\nG90 G0 X0. Y0.\nG53 G0 X145. Y24.\nG1 X12. Y10. F300.\nM30\n", false);
-    assert!(ngc.contains("G53 G0 X145.000 Y24.000"), "{}", ngc);
+    assert!(!ngc.contains("G53") && !ngc.contains("145.000"), "{}", ngc);
+    // the following work-coordinate move converts like any other
     assert!(ngc.contains("G1 X12.000 Y10.000"), "{}", ngc);
-    // the machine move must never be printed as a plain work-coordinate G0
-    for l in ngc.lines().filter(|l| l.contains("X145.000")) {
-        assert!(l.contains("G53 "), "machine point without G53: {}", l);
-    }
 }
 
-#[test] fn work_offsets_are_preserved_including_decimals() {
+#[test]
+fn work_offsets_are_dropped_whole() {
+    // G59.1/G59.9 must parse as one word and must leave nothing behind
     for g in ["G54", "G55", "G59", "G59.1", "G59.9"] {
-        let got = rewrite_to_isel(&format!("O1\n{}\\nG00 X1.\\nM30\n", g)).unwrap();
-        assert_eq!(got.lines().next().unwrap(), format!("@{}", g), "{} not preserved", g);
+        let got = rewrite_to_isel(&format!("O1\n{}\nG00 X1.\nM30\n", g)).unwrap();
+        assert_eq!(got, "FASTABS X1000", "{} left a trace in {}", g, got);
     }
-    // G59.1 must not be read as G59 plus junk
-    let got = rewrite_to_isel("O1\nG59.1\nG00 X1.\nM30\n").unwrap();
-    assert_eq!(got.lines().next().unwrap(), "@G59.1");
 }
 
-// ── Stage 1A: axis-aware position validity after G53 ────────────────────────
-// A G53 block or a work-offset change leaves the work coordinates of the axes
-// it touched unknown. A later move may re-establish only the axes it commands;
-// an arc must never be resolved from a stale coordinate.
+// ── dropped positioning never breaks the work-coordinate stream ─────────────
+// Machine positioning (G53 blocks, offset switches, home runs) no longer
+// exists in the output program, so the absolute stream always starts where its
+// previous emitted move placed the machine: an arc never needs a stale start.
+// (The old contract — reject the arc until every lost axis is commanded —
+// existed only because those jumps were emitted into the program.)
 #[test]
-fn a_z_move_after_g53_does_not_re_establish_xy_for_an_arc() {
-    // G1 Z10.5 restores Z only: the arc start XY was lost with the G53 block.
-    let e = rewrite_to_isel(
-        "O1\nG90 G0 X0. Y0.\nG53 G0 X145. Y24.\nG1 Z10.5 F300.\nG2 X20. Y20. I5. J0.\nM30\n",
-    )
-    .unwrap_err();
-    assert!(
-        e.contains("line 5") && e.contains("arc start position unknown") && e.contains("X and Y"),
-        "{}",
-        e
-    );
-    assert!(e.contains("G2 X20. Y20. I5. J0."), "block not quoted: {}", e);
-}
-
-#[test]
-fn an_x_only_move_after_g53_leaves_y_unknown() {
-    let e = rewrite_to_isel(
-        "O1\nG90 G0 X0. Y0.\nG53 G0 X145. Y24.\nG1 X12. F300.\nG2 X20. Y20. I5. J0.\nM30\n",
-    )
-    .unwrap_err();
-    assert!(
-        e.contains("line 5") && e.contains("arc start position unknown") && e.contains("Y"),
-        "{}",
-        e
-    );
-}
-
-#[test]
-fn a_full_xy_move_after_g53_re_establishes_the_arc_start() {
-    // the valid program is not rejected for containing a G53: only the
-    // operation that needed the lost knowledge is.
+fn an_arc_after_dropped_machine_blocks_resolves_from_the_work_stream() {
+    // the X145 Y24 machine move and the G55 switch between it and the arc
+    // cost nothing: the arc start is the last commanded work move, (0, 0)
     let got = rewrite_to_isel(
-        "O1\nG90 G0 X0. Y0.\nG53 G0 X145. Y24.\nG1 X12. Y10. F300.\nG2 X20. Y20. I5. J0.\nM30\n",
+        "O1\nG90 G0 X0. Y0.\nG53 G0 X145. Y24.\nG55\nG1 Z10.5 F300.\nG2 X20. Y20. I5. J0.\nM30\n",
     )
     .unwrap();
-    assert!(got.contains("CWABS X20000 Y20000 I17000 J10000"), "{}", got);
+    assert!(got.contains("CWABS X20000 Y20000 I5000 J0"), "{}", got);
+    // machine coordinates never became arc input, and G55 left no trace
+    assert!(!got.contains("145") && !got.contains('@'), "{}", got);
 }
 
 #[test]
-fn g53_invalidates_only_the_axes_it_moves() {
-    // Z-only machine move: the XY knowledge survives, the arc resolves.
-    let got = rewrite_to_isel("O1\nG00 X10. Y10.\nG53 G0 Z-60.\nG2 X20. Y20. I15. J10.\nM30\n")
-        .unwrap();
-    assert!(got.contains("CWABS X20000 Y20000 I25000 J20000"), "{}", got);
-    // X/Y machine move: the arc is rejected even though X/Y reappear in it —
-    // they are the arc's ENDPOINT, its start is the machine point.
-    must_err("G00 X10. Y10.\nG53 G0 X145. Y24.\nG2 X20. Y20. I15. J10.", "arc start position unknown");
-    // X/Y/Z machine move: even the arc's own Z word cannot be checked against
-    // the (unknown) start height.
-    must_err(
-        "G00 X10. Y10. Z5.\nG53 G1 X145. Y24. Z-60. F300.\nG2 X20. Y20. I15. J10. Z-60.",
-        "arc start position unknown",
-    );
-    // ... while the same machine move followed by a commanded XY keeps going:
-    rewrite_to_isel("O1\nG00 X10. Y10. Z5.\nG53 G1 X145. Y24. Z-60. F300.\nG0 X0. Y0.\nG2 X20. Y20. I15. J10.\nM30\n")
-        .unwrap();
-}
-
-// ── Stage 1B: work-offset changes and coordinate validity ───────────────────
-// The converter owns no offset table, so switching the active work system
-// relocates the physical position out of its reach: every axis goes unknown
-// until an absolute move commands it. The G54-G59.9 line itself always
-// survives, repeated or not.
-#[test]
-fn work_offset_change_invalidates_position_until_re_established() {
-    // full XY move: the arc resolves again
-    rewrite_to_isel("O1\nG00 X10. Y10.\nG55\nG1 X12. Y10. F300.\nG2 X20. Y20. I5. J0.\nM30\n")
-        .unwrap();
-    // X only: Y stays unknown
-    must_err("G00 X10. Y10.\nG55\nG1 X12. F300.\nG2 X20. Y20. I5. J0.", "arc start position unknown");
-    // Z only: XY stay unknown
-    must_err("G00 X10. Y10.\nG55\nG1 Z-1. F300.\nG2 X20. Y20. I5. J0.", "arc start position unknown");
-    // switching between two offsets costs the XY knowledge again
-    let e = rewrite_to_isel(
-        "O1\nG55\nG00 X10. Y10.\nG54\nG00 X10. Y10.\nG56\nG2 X20. Y20. I15. J10.\nM30\n",
-    )
-    .unwrap_err();
-    assert!(e.contains("arc start position unknown"), "{}", e);
-    // restating the SAME offset is not a change and costs nothing
-    rewrite_to_isel("O1\nG54\nG00 X10. Y10.\nG54\nG2 X20. Y20. I15. J10.\nM30\n").unwrap();
-    // both G5x lines of the switch survive in source order
-    let got = rewrite_to_isel("O1\nG00 X10. Y10.\nG54\nG01 X12. F300.\nG55\nG01 X13.\nM30\n").unwrap();
-    assert!(got.contains("@G54") && got.contains("@G55"), "{}", got);
-    assert!(got.find("@G54").unwrap() < got.find("@G55").unwrap(), "{}", got);
-}
-
-#[test] fn g43_h_and_g49_survive_in_order() {
+fn g43_h_and_g49_are_dropped_but_their_moves_survive() {
     let got = rewrite_to_isel(
         "O1\nG90 G00 X0. Y0.\nG49\nG1 Z-1. F200.\nG43 H1\nG1 Z-2.\nG49\nG1 Z-3.\nM30\n",
     ).unwrap();
-    let lines: Vec<&str> = got.lines().collect();
-    let at = |s: &str| {
-        lines
-            .iter()
-            .position(|l| *l == s)
-            .unwrap_or_else(|| panic!("{} missing from {:?}", s, lines))
-    };
-    // source order: G49, its move, G43 H1, its move, G49, its move
-    assert!(at("@G49") < at("MOVEABS Z-1000"));
-    assert!(at("MOVEABS Z-1000") < at("@G43 H1"));
-    assert!(at("@G43 H1") < at("MOVEABS Z-2000"));
-    assert!(at("MOVEABS Z-2000") < at("MOVEABS Z-3000"));
-    assert_eq!(lines.iter().filter(|l| **l == "@G49").count(), 2);
+    // the Z moves are part geometry; the tool-length words name the machine's
+    // offset table, and the engine header already carries G49
+    assert_eq!(got, "FASTABS X0 Y0\nVEL 3333.3400\nMOVEABS Z-1000\nMOVEABS Z-2000\nMOVEABS Z-3000");
 }
 
-#[test] fn g43_h_never_reaches_the_output_without_its_offset_block() {
-    // the converter's own header carries G49; a source G43 H1 must still be in
-    // the program after it (H is never dropped)
+#[test] fn source_g43_and_h_never_reach_the_output() {
     let (ngc, _) = convert("O1\nG90 G0 X0. Y0.\nG43 H1\nG1 Z-1. F200.\nM30\n", false);
-    let header_g49 = ngc.find("G49").expect("header G49");
-    let src_g43 = ngc.find("G43 H1").expect("source G43 H1");
-    assert!(header_g49 < src_g43, "source G43 must come after the header's G49:\n{}", ngc);
+    // the header's G49 is the only tool-length word in the program; putting
+    // the tool in is the operator's job on the machine, not the program's
+    assert!(!ngc.contains("G43") && !ngc.contains(" H1"), "{}", ngc);
+    assert!(ngc.contains("G1 Z-1.000"), "{}", ngc);
 }
 
 #[test] fn home_runs_at_program_start_and_end_are_dropped() {
@@ -302,11 +203,12 @@ fn work_offset_change_invalidates_position_until_re_established() {
     assert_eq!(got.lines().count(), 4, "{}", got);
 }
 
-#[test] fn home_run_between_cuts_is_an_error_with_its_line() {
-    let e = rewrite_to_isel("O1\nG00 X0. Y0.\nG1 Z-1. F100.\nG1 X5.\nG28 Z0.\nG1 X6.\nM30\n")
-        .unwrap_err();
-    assert!(e.contains("line 5"), "{}", e);
-    assert!(e.contains("G28"), "{}", e);
+#[test] fn home_run_between_cuts_is_dropped_not_an_error() {
+    // the machine trip home is positioning, not part geometry: the absolute
+    // stream just continues where its own coordinates say
+    let got = rewrite_to_isel("O1\nG00 X0. Y0.\nG1 Z-1. F100.\nG1 X5.\nG28 Z0.\nG1 X6.\nM30\n").unwrap();
+    assert!(!got.contains("G28"), "{}", got);
+    assert_eq!(got.lines().count(), 5, "{}", got);
 }
 
 // ── Stage 1B: M codes ───────────────────────────────────────────────────────
@@ -330,24 +232,18 @@ fn work_offset_change_invalidates_position_until_re_established() {
     assert!(!ngc.contains("S500 M03"), "{}", ngc);
 }
 
-#[test] fn pauses_coolant_and_tool_change_are_preserved() {
+#[test] fn pauses_coolant_and_tool_changes_are_recognised_and_dropped() {
     let got = rewrite_to_isel(
         "O1\nT1 M06\nG00 X0.\nG01 X1. F100.\nM08\nG01 X2.\nM07\nG01 X3.\nM09\nM00\nM01\nT2 M06\nM30\n",
     ).unwrap();
-    for want in ["@T1 M06", "@M08", "@M07", "@M09", "@M00", "@M01", "@T2 M06"] {
-        assert!(got.contains(want), "{} missing from {}", want, got);
-    }
-    // source order survives
-    let seq: Vec<usize> = ["@M08", "@M07", "@M09", "@M00", "@M01", "@T2 M06"]
-        .iter().map(|s| got.find(s).unwrap()).collect();
-    assert!(seq.windows(2).all(|w| w[0] < w[1]), "{}", got);
+    // machine-side setup: every one of them converts cleanly and vanishes
+    assert_eq!(got, "FASTABS X0\nVEL 1666.6700\nMOVEABS X1000\nMOVEABS X2000\nMOVEABS X3000");
 }
 
 #[test] fn machine_output_and_parameter_codes_need_their_exact_number() {
     let got = rewrite_to_isel("O1\nG00 X0.\nM64 P3\nG01 X1. F100.\nM65 P3\nM32 P2\nM30\n").unwrap();
-    for want in ["@M64 P3", "@M65 P3", "@M32 P2"] {
-        assert!(got.contains(want), "{} missing from {}", want, got);
-    }
+    // the blocks are machine-side: the P number is checked, nothing survives
+    assert_eq!(got, "FASTABS X0\nVEL 1666.6700\nMOVEABS X1000");
     must_err("G01 X1. F100.\nM64", "M64 needs a P word");
     must_err("G01 X1. F100.\nM64 P2.5", "not an output/parameter number");
 }

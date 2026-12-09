@@ -725,9 +725,11 @@ pub fn convert_file_with_ratio(
             batch.push(c.nline() + "M05");
             log("Spindle: stop");
         } else if let Some(code) = line.strip_prefix('@') {
-            // A source G/M command the ISEL stream cannot carry (G43/G49, G53,
-            // G54-G59.9, Tn M06, M00/M01, M07-M09, M32/M64/M65): written with an
-            // N number, in source order, exactly as the post programmed it.
+            // A hand-written G/M command the ISEL stream cannot carry, written
+            // with an N number, in source order, exactly as programmed. The
+            // Fanuc adapter no longer produces these: it drops that category
+            // (G43/G49, G53, G54-G59.9, Tn M06, M00/M01, M07-M09, M32/M64/M65)
+            // because the ISEL conversion never emits them either.
             batch.extend(c.flush_moveabs_buffer(log));
             // The first spindle start is deliberately held back to the first Z
             // retract; a tool change or a program stop must not jump ahead of it.
