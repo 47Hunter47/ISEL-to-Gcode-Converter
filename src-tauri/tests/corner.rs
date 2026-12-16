@@ -470,6 +470,10 @@ fn z_only_moves_never_create_corners() {
     let p = analyze(
         "VEL 16667\nMOVEABS X0 Y0\nMOVEABS X10000 Y0 Z-1000\nMOVEABS Z-2000\nMOVEABS X10000 Y10000 Z-2000\n",
     );
+    // A Z-only move is never a vertex inside a run. The head-on meeting it
+    // leaves at the break is judged too (`judge_break`), but a 90 deg meeting
+    // is not a reversal — see `a_head_on_reversal_at_a_pure_z_infeed_
+    // slows_row_ends_not_rows` for the antiparallel case.
     assert_eq!(p.corners, 0);
 }
 
@@ -637,6 +641,50 @@ fn a_reversal_at_a_depth_committing_break_is_slowed_on_the_short_moves() {
     let (on, _, t_on) = run(tip, false, true);
     assert_same_geometry(&off, &on);
     assert!(t_on > t_off, "the reversal is slower: {} vs {}", t_on, t_off);
+}
+
+/// Mert's temizlik.ncp in miniature: up and down the SAME line, a deeper pass
+/// at every reversal, the rows joined by a pure-Z infeed that carries no XY
+/// direction. The rows meet head on, and that meeting is judged whatever the
+/// lengths are: the 2 mm before a row end and the 2 mm after the next row
+/// starts take the profile floor, the 60 mm between them keep full feed. The
+/// long-row refusal (4141e56) stands for step-over pass ends, where slowing
+/// the row itself is the straight-line slowdown; here the point insertion
+/// added by 46b1751 slows the reversals without touching the rows.
+#[test]
+fn a_head_on_reversal_at_a_pure_z_infeed_slows_row_ends_not_rows() {
+    // 4/6/8 are the rows (plunges on 3/5/7); row 8 ends at the program, not
+    // at a reversal, so only its start slows.
+    let text = "FASTABS X0 Y0\nVEL 10002\nMOVEABS Z-100\nMOVEABS X60000\nMOVEABS Z-300\nMOVEABS X0\nMOVEABS Z-500\nMOVEABS X60000\n";
+    let p = analyze(text);
+    let f = |line: u64| p.factors.get(&line).copied().unwrap_or(1.0);
+    assert_eq!(f(4), 0.25, "row to +X: {:?}", p.factors);
+    assert_eq!(f(6), 0.25, "row back: {:?}", p.factors);
+    assert_eq!(f(8), 1.0, "a row ending at a retract is no reversal: {:?}", p.factors);
+    assert_eq!(p.corners, 2);
+
+    let ins = |line: u64| {
+        let mut v: Vec<(i64, i64)> = p
+            .inserts
+            .get(&line)
+            .map(|l| {
+                l.iter()
+                    .map(|i| ((i.t * 1000.0).round() as i64, (i.f * 100.0).round() as i64))
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort();
+        v
+    };
+    assert_eq!(ins(4), vec![(967, 100)], "arrival zone on row 4: {:?}", p.inserts);
+    assert_eq!(ins(6), vec![(33, 25), (967, 100)], "both zones on row 6: {:?}", p.inserts);
+    assert_eq!(ins(8), vec![(33, 25)], "departure zone on row 8: {:?}", p.inserts);
+
+    let (on, _, t_on) = run(text, false, true);
+    let (off, _, t_off) = run(text, false, false);
+    assert_same_geometry(&off, &on);
+    assert!(on.contains(" F150"), "the zones run at the floor of F600:\n{}", on);
+    assert!(t_on > t_off, "the reversals cost time: {} vs {}", t_on, t_off);
 }
 
 /// The same machine, the other purlin: every pass ends in a tip fillet of
@@ -1664,7 +1712,8 @@ fn a_real_z_plunge_still_ends_the_run() {
     );
     // the straight stays a straight: the dive-prep halving only rides on a
     // park that is short, and this 10 mm approach is beyond the gate; the
-    // vertex the break hides meets the same long-park skip in `judge_break`
+    // head-on meeting the dive leaves is a 90 deg turn, judged only inside
+    // the profile's flat reversal band
     assert!(plunged.factors.is_empty(), "{:?}", plunged.factors);
 }
 
@@ -1697,34 +1746,56 @@ fn corner_on_changes_only_feed_words_when_a_point_repeats() {
 }
 
 #[test]
-fn the_move_parking_the_tool_over_a_dive_point_halves_its_feed() {
+fn the_move_parking_the_tool_over_a_dive_point_never_enters_at_full_feed() {
     // user rule: a pure-Z descent must not be entered at full cutting speed.
     // Only the line that parks the tool at the dive XY halves, and only while
     // that park is short enough to carry the reduction (see
-    // `a_dive_at_the_end_of_a_long_row_does_not_slow_the_row` for the gate);
-    // the dive line itself keeps the plunge feed (pure_z_line_never_carries_a_
+    // `a_dive_at_the_end_of_a_long_row_slows_only_its_two_mm_zones` for the
+    // gate). Where the dive reverses the run, the head-on meeting it leaves is
+    // judged by the reversal rule and its floor out-rules the halving; the
+    // dive line itself keeps the plunge feed (pure_z_line_never_carries_a_
     // reduced_feed pins that side), a jog (XY+Z step-over) is not a dive, and
     // a level change done at a rapid has no cut line before it to halve.
     let dive = "VEL 16667\nFASTABS X0 Y0\nMOVEABS X0 Y0 Z0\n\
                 MOVEABS X2500 Y0 Z0\nMOVEABS Z-100\nMOVEABS X0 Y0 Z-100\n";
     let p = analyze(dive);
-    assert_eq!(p.factors.get(&4), Some(&0.5), "{:?}", p.factors);
-    assert_eq!(p.factors.len(), 1, "the halving rides once: {:?}", p.factors);
+    assert_eq!(p.factors.get(&4), Some(&0.25), "the meeting floor out-rules the halving: {:?}", p.factors);
+    assert_eq!(p.factors.len(), 1, "the reduction rides once: {:?}", p.factors);
     let (on, _, t_on) = run(dive, false, true);
     let (off, _, t_off) = run(dive, false, false);
     assert_same_geometry(&off, &on);
     let park = on.lines().find(|l| l.contains("X2.500 Y0.000 Z0.000")).unwrap();
-    assert!(park.contains(" F500"), "the approach halves: {}", park);
+    assert!(park.contains(" F250"), "the park runs at the meeting floor: {}", park);
     assert!(
         on.lines().any(|l| l.contains(" G1 ") && l.ends_with("Z-0.100 F1000")),
         "the dive restores the plunge feed:\n{}", on
     );
-    assert!(t_on > t_off, "halving an approach must cost time: {t_on} vs {t_off}");
+    assert!(t_on > t_off, "slowing the approach must cost time: {t_on} vs {t_off}");
 
-    // a retract (Z up) is not a dive: nothing halves before it
+    // the raw halving survives where the run continues through the dive (no
+    // meeting turn to judge), and its gate owns it: the same dive reached on a
+    // long straight approach leaves nothing behind.
+    let fwd = "VEL 16667\nFASTABS X0 Y0\nMOVEABS X2500 Y0\nMOVEABS Z-100\nMOVEABS X3000 Y0 Z-100\n";
+    assert_eq!(analyze(fwd).factors.get(&3), Some(&0.5), "a short park still halves");
+    let long_fwd = "VEL 16667\nFASTABS X0 Y0\nMOVEABS X20000 Y0\nMOVEABS Z-100\nMOVEABS X22000 Y0 Z-100\n";
+    assert!(
+        analyze(long_fwd).factors.is_empty(),
+        "a long approach at a straight dive keeps its feed: {:?}",
+        analyze(long_fwd).factors
+    );
+
+    // a retract (Z up) is not a dive: nothing halves before it. The rows that
+    // meet head-on across it are judged by the reversal rule — floor 0.25,
+    // never the 0.5 halving.
     let back = "VEL 16667\nMOVEABS X0 Y0 Z-100\nMOVEABS X50000 Y0 Z-100\n\
                 MOVEABS Z0\nMOVEABS X0 Y0 Z0\n";
-    assert!(analyze(back).factors.is_empty(), "a retract is not a dive");
+    let back_p = analyze(back);
+    assert_eq!(back_p.factors.get(&3), Some(&0.25), "{:?}", back_p.factors);
+    assert!(
+        back_p.factors.values().all(|&v| v != 0.5),
+        "a retract is not a dive: {:?}",
+        back_p.factors
+    );
 
     // the dive after a rapid has no parked cut line: rapids carry no F
     let rapid = "FASTABS X50000 Y0\nVEL 16667\nMOVEABS Z-100\nMOVEABS X0 Y0 Z-100\n";
@@ -1737,31 +1808,32 @@ fn the_move_parking_the_tool_over_a_dive_point_halves_its_feed() {
 }
 
 #[test]
-fn a_dive_at_the_end_of_a_long_row_does_not_slow_the_row() {
-    // The serpentine raster of real programs: rows joined by a pure-Z infeed
-    // at their ends. Halving a park longer than `ramp_max_seg_mm` pays for
-    // the arrival by slowing the whole straight — the same failure
-    // `judge_break` avoids when it refuses to slow a long row for the
-    // reversal it ends on. The rule may only halve while the park itself is
-    // short (a segment is never split).
+fn a_dive_at_the_end_of_a_long_row_slows_only_its_two_mm_zones() {
+    // The serpentine raster of a cleaning pass (Mert's temizlik.ncp): rows
+    // joined by a pure-Z infeed at their ends. The infeed carries no XY
+    // direction, so each end is a head-on meeting — judged whatever the rows
+    // are: the 2 mm before the dive and the 2 mm after it run at the meeting
+    // floor, the 60 mm between them keep full feed. The zone insertion that
+    // landed after this test was first pinned is exactly what makes that
+    // possible without the straight-line slowdown 4141e56 had to refuse (a
+    // segment that could not be split had to be slowed whole or not at all).
     let row = "VEL 25005\nFASTABS X0 Y0\nMOVEABS X60000 Y0\nMOVEABS Z-100\n\
                MOVEABS X0 Y0\nMOVEABS Z-200\nMOVEABS X60000 Y0\n";
     let p = analyze(row);
-    assert!(
-        p.factors.is_empty(),
-        "the 60 mm rows ran at the dive-preparation feed: {:?}",
-        p.factors
-    );
+    let f = |line: u64| p.factors.get(&line).copied().unwrap_or(1.0);
+    assert_eq!(f(3), 0.25, "row to +X: {:?}", p.factors);
+    assert_eq!(f(5), 0.25, "row back: {:?}", p.factors);
+    assert_eq!(f(7), 1.0, "the last row ends at the program, not at a meeting: {:?}", p.factors);
     let (on, _, t_on) = run(row, false, true);
     let (off, _, t_off) = run(row, false, false);
-    assert_eq!(on, off, "a row that only reverses has nothing to reduce:\n{}", on);
-    assert_eq!(t_on, t_off);
+    assert_same_geometry(&off, &on);
+    assert!(on != off, "the dive ends slow now:\n{}", on);
+    assert!(on.contains(" F375"), "the zones run at the floor of F1500:\n{}", on);
+    assert!(t_on > t_off, "the zones must cost time: {t_on} vs {t_off}");
 
-    // The rule itself survives the gate: a park that is genuinely short
-    // still halves before the dive.
-    let short = "VEL 25005\nFASTABS X0 Y0\nMOVEABS X3000 Y0\nMOVEABS Z-100\nMOVEABS X0 Y0\n";
-    let s = analyze(short);
-    assert_eq!(s.factors.get(&3), Some(&0.5), "{:?}", s.factors);
+    // The halving gate survives where the meeting rule cannot out-rule it:
+    // `the_move_parking_the_tool_over_a_dive_point_never_enters_at_full_feed`
+    // pins both its sides there.
 }
 
 // ── arc symmetry, arc representation, and 180° turns ───────────────────────

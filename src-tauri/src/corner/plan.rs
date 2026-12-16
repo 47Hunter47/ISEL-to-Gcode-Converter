@@ -46,6 +46,12 @@ pub fn analyze(text: &str) -> CornerPlan {
     analyze_with(text, &CornerParams::default())
 }
 
+/// Where the profile's flat reversal band begins (150° reads the same feed as
+/// 180°). `judge_break` classifies a head-on meeting only inside this band:
+/// anything less is a vertex whose true turn belongs to the contour's window,
+/// not to the raw meeting of two run ends.
+const REVERSAL_DEG: f64 = 150.0;
+
 /// Plan with `params` instead of the defaults; they are `cleaned()` here, so
 /// callers may pass anything the UI produced.
 pub fn analyze_with(text: &str, params: &CornerParams) -> CornerPlan {
@@ -290,12 +296,16 @@ fn native_arc(
 /// this both turns would run at full feed — the abrupt reversals reported where
 /// the rows dip in and out of a narrow feature.
 ///
-/// A pass end — two long rows meeting a step-over — is a reversal the
-/// controller makes on its own, and slowing the rows for it is the
-/// straight-line slowdown. So the break is judged only when one of the two
-/// neighbouring segments is short enough to slow, and even then only the short
-/// segments receive the factor: a segment is never split, so a long row keeps
-/// its feed.
+/// A gap with an XY direction is a step-over, and the pass end it makes — two
+/// long rows at the next pass — is a reversal the controller makes on its own:
+/// slowing the rows for it is the straight-line slowdown, so that junction is
+/// judged only when one of the two neighbouring segments is short enough to
+/// slow (4141e56). A gap with no XY direction (a pure-Z infeed at a row end)
+/// is no pass end: it is judged when the meeting is a reversal — rows cut up
+/// and down the same line, antiparallel inside the profile's flat band
+/// (`REVERSAL_DEG`). A long neighbour then slows only inside the
+/// `decel_zone_mm` the zone insertion puts on it, the row itself keeping its
+/// feed.
 fn judge_break(
     b: &Break,
     gap_end: (f64, f64, f64),
@@ -305,14 +315,20 @@ fn judge_break(
     head_line: u64,
     plan: &mut CornerPlan,
 ) {
-    let gap = (gap_end.0 - b.start.0, gap_end.1 - b.start.1, gap_end.2 - b.start.2);
+    // The gap, like the run's own tail and head, is measured in the run's mode:
+    // in XY mode a gap that only moves Z carries no direction the turn could be
+    // measured against — it is the vertex itself, not one of its neighbours.
+    let mut gap = (gap_end.0 - b.start.0, gap_end.1 - b.start.1, 0.0);
+    if d3 {
+        gap.2 = gap_end.2 - b.start.2;
+    }
     let mut e = (head_end.0 - gap_end.0, head_end.1 - gap_end.1, 0.0);
     if d3 {
         e.2 = head_end.2 - gap_end.2;
     }
     let le = e.0.hypot(e.1).hypot(e.2);
     let lg = gap.0.hypot(gap.1).hypot(gap.2);
-    if le <= TOL_MM || !(p.short_seg(b.tail_len) || p.short_seg(le)) {
+    if le <= TOL_MM || (lg > TOL_MM && !(p.short_seg(b.tail_len) || p.short_seg(le))) {
         return;
     }
     let unit = |v: (f64, f64, f64), l: f64| (v.0 / l, v.1 / l, v.2 / l);
@@ -367,8 +383,27 @@ fn judge_break(
         corner(t1, tail, step);
         corner(t2, step, hd);
     } else {
-        // A gap that only plunges leaves no XY direction: the runs meet head on.
-        corner(turn_deg(b.dir, head, d3), tail, hd);
+        // A gap with no XY direction: the tool stopped, changed depth, and
+        // left along a new direction. Judge it only as a REVERSAL — the tail
+        // and head antiparallel within the profile's flat 150..180 band. Below
+        // that the vertex is ambiguous: a closed contour split by a depth
+        // change (Mert's slot program) reads a raw turn here too, but the
+        // contour's true turn is spread over its own window and the run's
+        // curve stages price it; only the antiparallel case — rows cut up and
+        // down the same line — says "the path turns back", which no window
+        // reading can explain away. The new run's first segment is the LEAVING
+        // side of the meeting: its slow zone sits at its start.
+        let deg = turn_deg(b.dir, head, d3);
+        if deg >= REVERSAL_DEG {
+            corner(
+                deg,
+                tail,
+                Slot {
+                    at_end: false,
+                    ..hd
+                },
+            );
+        }
     }
 }
 
