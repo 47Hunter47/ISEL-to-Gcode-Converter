@@ -1,8 +1,9 @@
 // Parity against Mert's real CAM programs (demo1.ncp / demo2.ncp sent
-// 2026-11-12, temizlik.ncp sent 2026-12-16). The g1 goldens are the .ngc files
-// he converted with the shipped python app, so this is byte-parity against
-// published output, not a re-run. demo2 has 100 arc commands and linearises to
-// 314k lines; demo1 has none, so both modes produce the same bytes.
+// 2026-11-12, temizlik.ncp sent 2026-12-16, boru.ncp sent 2026-12-18). The g1
+// goldens are the .ngc files he converted with the shipped python app, so this
+// is byte-parity against published output, not a re-run. demo2 has 100 arc
+// commands and linearises to 314k lines; demo1 has none, so both modes produce
+// the same bytes.
 use isel_to_gcode::convert::convert_file;
 use isel_to_gcode::corner::CornerParams;
 
@@ -77,4 +78,23 @@ fn temizlik_g1_matches_published() {
 #[test]
 fn temizlik_g1_corners_slows_every_row_end() {
     run("temizlik", false, true, "temizlik_expected.g1.corners.ngc", 85.75696801987593);
+}
+
+// The second shape of the same complaint (boru.ncp): a git-gel of ~220 passes
+// whose infeed line at the top end spells the reversal as a 62 um lane shift
+// (`MOVEABS X32 Z-245`) while the first pass says it plainly (`MOVEABS Z-146`).
+// A step no window-wide pass separation explains is the vertex itself, so the
+// reversal is judged whatever its spelling: both directions slow in their 2 mm
+// zones (436 zone points at that end) and the shift line enters at the corner
+// feed. The goldens are the converter's own output either side of the rule —
+// boru.ncp came in without a published conversion of its plain mode.
+#[test]
+fn boru_g1_is_the_plain_conversion() {
+    run("boru", false, false, "boru_expected.g1.ngc", 48.383774710206964);
+}
+
+#[test]
+fn boru_g1_corners_slows_reversals_at_both_end_spellings() {
+    // +3.5 % of cycle time buys the deceleration into and out of every turn
+    run("boru", false, true, "boru_expected.g1.corners.ngc", 51.932630141396054);
 }

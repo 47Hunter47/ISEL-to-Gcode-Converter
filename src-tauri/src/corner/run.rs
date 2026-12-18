@@ -232,7 +232,12 @@ impl Group {
                 continue;
             }
             list.sort_by(|a, b| a.t.total_cmp(&b.t));
-            plan.inserts.entry(lines[s]).or_default().extend(list.drain(..));
+            // A corner exactly at a run boundary is judged by both this loop
+            // and the break's junction rule: same point, one block boundary —
+            // `add_insert` keeps the lower feed.
+            for ins in list.drain(..) {
+                plan.add_insert(lines[s], ins);
+            }
         }
     }
 }

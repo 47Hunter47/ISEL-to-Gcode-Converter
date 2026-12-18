@@ -576,29 +576,37 @@ fn a_curve_is_never_slower_than_the_corner_it_rounds() {
 
 /// The serpentine of Mert's 1.ncp, reduced to its shape: a 60 mm row, a 0.1 mm
 /// jog that carries the 0.15 mm Z step to the next pass, then the next row back.
-/// The jog is ten times shorter than the 1 mm analysis window, so the chord
-/// jumped across it and read the one pass end as a 180 deg reversal at *both* of
-/// its ends; each of those put the profile floor on the whole 60 mm row that met
-/// it (F375 on rows whose base feed is F1500 — the reported straight-line
-/// slowdown). A jog that commits as much depth as it travels in plane is a
-/// step-over, so the run ends there and neither row is corner territory.
+/// The jog is a pass end only in spelling: ten times narrower than the window
+/// that separates passes, it is the vertex where the rows meet head-on, and the
+/// reversal across it is judged (boru.ncp) — in the 2 mm zones only, the rows
+/// keeping their feed for the rest (the 4141e56 refusal belongs to pass ends a
+/// real step-over makes). The split itself stands (v2.10.1, 92860 Z step at
+/// X300000 Y-97000): a jog means "the XY travel is positioning".
 #[test]
 fn a_jog_that_commits_depth_ends_the_run() {
     let text = "VEL 25005\nMOVEABS Z-50\nMOVEABS X0 Y0\nMOVEABS X60000 Y0\n\
                 MOVEABS X60100 Y0 Z-150\nMOVEABS X0 Y-100\nMOVEABS X-2000 Y-100\n";
     let p = analyze(text);
-    assert!(p.factors.is_empty(), "the pass end must not slow either row: {:?}", p.factors);
+    assert_eq!(p.factors.get(&4), Some(&0.25), "approach row: {:?}", p.factors);
+    assert_eq!(p.factors.get(&5), Some(&0.25), "step into the reversal: {:?}", p.factors);
+    assert_eq!(p.factors.len(), 2, "the head row keeps its line feed: {:?}", p.factors);
+    assert_eq!(
+        p.inserts.get(&6).map(|l| {
+            l.iter()
+                .map(|i| ((i.t * 1000.0).round() as i64, (i.f * 100.0).round() as i64))
+                .collect::<Vec<(i64, i64)>>()
+        }),
+        Some(vec![(33, 25)]),
+        "departure zone at the head row's start: {:?}",
+        p.inserts
+    );
 
     let (on, _, t_on) = run(text, false, true);
     let (off, _, t_off) = run(text, false, false);
     assert_same_geometry(&off, &on);
-    assert_eq!(
-        on.lines().filter(|l| l.contains(" G1") && l.contains(" F")).count(),
-        0,
-        "a row carries a reduced feed:\n{}",
-        on
-    );
-    assert_eq!(t_on, t_off, "nothing on this path is slowed");
+    // the rows themselves still run at full feed outside their zones: only the
+    // 2 mm blocks around the vertex carry a reduced F
+    assert!(t_on > t_off, "the hidden reversal costs time: {t_on} vs {t_off}");
 }
 
 /// A run ends where a short move commits depth, and the tool keeps cutting
@@ -687,15 +695,72 @@ fn a_head_on_reversal_at_a_pure_z_infeed_slows_row_ends_not_rows() {
     assert!(t_on > t_off, "the reversals cost time: {} vs {}", t_on, t_off);
 }
 
+/// Mert's boru.ncp: the same git-gel, but the infeed line at one end spells
+/// the reversal as a step-over — `MOVEABS X32 Z-245` carries the 62 µm lane
+/// shift on it while `MOVEABS Z-146` at the other end does not. A step that
+/// no pass is actually separated by (a fraction of the analysis window) is
+/// still the vertex, and the reversal hidden by its spelling must be judged
+/// like the pure-Z one: both directions slow in their zones. Lines 4/6/8/10/
+/// 12 are the rows; 5/9 are the in-run step-overs; 7/11 are the infeeds.
+#[test]
+fn a_sub_window_infeed_that_carries_the_lane_shift_slows_both_row_ends() {
+    let text = "FASTABS X-30 Y300\nVEL 25005\nMOVEABS Z-46\n\
+                MOVEABS X-32 Y-165300\nMOVEABS X30\nMOVEABS X32 Y300\n\
+                MOVEABS Z-146\nMOVEABS X30 Y-165300\nMOVEABS X-32\n\
+                MOVEABS X-30 Y300\nMOVEABS X32 Z-245\nMOVEABS X30 Y-165300\n";
+    let p = analyze(text);
+    let f = |line: u64| p.factors.get(&line).copied().unwrap_or(1.0);
+    let ins = |line: u64| {
+        let mut v: Vec<(i64, i64)> = p
+            .inserts
+            .get(&line)
+            .map(|l| {
+                l.iter()
+                    .map(|i| ((i.t * 1000.0).round() as i64, (i.f * 100.0).round() as i64))
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort();
+        v
+    };
+    // row 6 ends at the pure-Z dive (7): judged before this rule existed, pin
+    assert_eq!(f(6), 0.25, "the pure-Z spelling: {:?}", p.factors);
+    // row 10 ends at the lane-shifted dive (11): the same reversal
+    assert_eq!(f(10), 0.25, "the lane shift is not a pass end: {:?}", p.factors);
+    assert_eq!(
+        ins(10),
+        vec![(12, 25), (988, 100)],
+        "departure zone (run stage) + arrival zone (junction) on row 10: {:?}",
+        p.inserts
+    );
+    // row 12 leaves the same vertex: zone at its start, line feed stays full
+    assert_eq!(ins(12), vec![(12, 25)], "departure zone on row 12: {:?}", p.inserts);
+    assert_eq!(f(12), 1.0, "the row ends at the program: {:?}", p.factors);
+    // the shift itself is real travel at the corner — a 90 deg pair into and
+    // out of it, and it must not cross at full feed between two slowed ends
+    assert!(
+        (f(11) - 0.4).abs() < 1e-3,
+        "the shift line: {:?}",
+        p.factors
+    );
+
+    let (on, _, t_on) = run(text, false, true);
+    let (off, _, t_off) = run(text, false, false);
+    assert_same_geometry(&off, &on);
+    assert!(t_on > t_off, "the hidden reversal costs time: {t_on} vs {t_off}");
+}
+
 /// The same machine, the other purlin: every pass ends in a tip fillet of
 /// r=0.59 mm built from 0.13 mm steps — 0.85 mm of path, shorter than the 1 mm
 /// analysis window. Each step looked like its own sharp corner, so the corner
 /// feed landed on the 62.8 mm row tangent to the tip (F859 on a row whose base
 /// feed is F1500). A cluster that has a radius of its own is one curved feature:
-/// the fillet runs slow, the rows it touches keep their feed. Lines are Mert's
-/// 1.ncp, jog included.
+/// the fillet runs slow at its arc feed. The rows touching the tip reverse
+/// head-on across the 0.1 mm jog to the next pass — the boru reversal — so they
+/// take the floor there too, but only inside their 2 mm zones; the row bodies
+/// keep their feed. Lines are Mert's 1.ncp, jog included.
 #[test]
-fn a_tip_fillet_shorter_than_the_window_does_not_slow_the_row_it_touches() {
+fn a_tip_fillet_shorter_than_the_window_slows_zones_not_whole_rows() {
     let text = "FASTABS X-296946 Y82151\nVEL 25005\nMOVEABS Z-50\n\
         MOVEABS X-296946 Y82151\n\
         MOVEABS X-298558 Y92267\n\
@@ -717,8 +782,9 @@ fn a_tip_fillet_shorter_than_the_window_does_not_slow_the_row_it_touches() {
     let base = 25005.0 / 16.6667;
     let p = analyze(text);
     assert!(
-        p.factors.values().all(|&f| f >= 0.30),
-        "no line may drop to the corner floor here: {:?}",
+        p.factors.values().all(|&f| f >= 0.25),
+        "nothing drops below the reversal floor: the fillet keeps its arc feed \
+         (0.506/0.545) and the rows take the floor only inside their zones: {:?}",
         p.factors
     );
 
@@ -741,17 +807,28 @@ fn a_tip_fillet_shorter_than_the_window_does_not_slow_the_row_it_touches() {
         }
         panic!("no move for {needle}:\n{on}")
     };
-    for row in ["X-361.850 Y92.865", "X-299.021 Y92.855"] {
+    // Row bodies run at full feed: the arrival insert hands the feed back
+    // before the row end. The reversal floor appears only in the 2 mm zones at
+    // the tip — the row end and the first 2 mm out of the jog.
+    for full in ["X-359.85", "X-299.021 Y92.855"] {
         assert!(
-            feed_at(row) >= base - 0.5,
-            "the 62.8 mm row {row} runs at F{}:\n{}",
-            feed_at(row),
+            feed_at(full) >= base - 0.5,
+            "the 62.8 mm row {full} runs at F{}:\n{}",
+            feed_at(full),
+            on
+        );
+    }
+    for zone in ["X-361.850 Y92.865", "X-359.750 Y92.860"] {
+        assert!(
+            feed_at(zone) <= base * 0.26,
+            "the zone {zone} must run at the reversal floor (F375 on F1500): F{} \n{}",
+            feed_at(zone),
             on
         );
     }
     assert!(
         feed_at("X-298.903 Y92.832") < base * 0.7,
-        "the tip fillet itself is not slowed:\n{}",
+        "the tip fillet itself runs slow:\n{}",
         on
     );
     assert!(t_on > t_off, "the fillet must still cost time: {t_on} vs {t_off}");
@@ -1802,9 +1879,16 @@ fn the_move_parking_the_tool_over_a_dive_point_never_enters_at_full_feed() {
     assert!(analyze(rapid).factors.is_empty(), "approach was a rapid: {:?}", analyze(rapid).factors);
 
     // a jog carries XY motion: it is a step-over, not a dive (run split only)
+    // — but its 0.1 mm step hides the rows' head-on reversal, which the
+    // reversal rule judges (boru.ncp): the approach slows in its zone, the jog
+    // itself enters at the corner feed, and the head row carries a zone at its
+    // start while keeping its line feed.
     let jog = "VEL 16667\nMOVEABS X0 Y0 Z0\nMOVEABS X50000 Y0 Z0\n\
                MOVEABS X50100 Y0 Z-100\nMOVEABS X0 Y0 Z-100\n";
-    assert!(analyze(jog).factors.is_empty(), "a jog is not a dive: {:?}", analyze(jog).factors);
+    let jog_p = analyze(jog);
+    assert_eq!(jog_p.factors.get(&3), Some(&0.25), "{:?}", jog_p.factors);
+    assert_eq!(jog_p.factors.get(&4), Some(&0.25), "{:?}", jog_p.factors);
+    assert_eq!(jog_p.factors.len(), 2, "the head row keeps its line feed: {:?}", jog_p.factors);
 }
 
 #[test]
@@ -2293,7 +2377,42 @@ fn a_contour_raster_with_depth_jogs_stays_xy_only() {
     }
     let p = analyze(&prog3(&pts));
     assert!(!p.scan3d, "a jogged raster is not a scan");
-    assert!(p.factors.is_empty(), "jogged rows must keep their feed: {:?}", p.factors);
+    // The jogs are sub-window (0.1 mm): every row end is a head-on reversal
+    // hidden by the jog's spelling and judged (boru.ncp). Nothing may drop
+    // below the reversal floor, and no row is slowed end to end — every line
+    // that takes a factor does so through zone points, with the body carried
+    // by the arrival insert that hands the feed back before the row end.
+    assert!(
+        p.factors.values().all(|&v| v >= 0.25 - 1e-9),
+        "below the reversal floor: {:?}",
+        p.factors
+    );
+    assert!(!p.factors.is_empty(), "the hidden reversals are judged");
+    // A short line may carry its factor whole (it fits inside one zone); a
+    // line that got zone points must hand the feed back, not run slowed to
+    // its end.
+    for (line, f) in &p.factors {
+        if let Some(l) = p.inserts.get(line) {
+            assert!(
+                l.iter().any(|i| (i.f - 1.0).abs() < 1e-9 && i.t > 0.9)
+                    || l.iter().any(|i| i.f <= 0.25 + 1e-9 && i.t < 0.1),
+                "line {} runs slowed end to end at {:?}: {:?}",
+                line,
+                f,
+                l
+            );
+        }
+    }
+    // every 60 mm row is one of them: an arrival zone hands the feed back
+    assert!(
+        p.inserts
+            .values()
+            .filter(|l| l.iter().any(|i| (i.f - 1.0).abs() < 1e-9 && i.t > 0.9))
+            .count()
+            >= 119,
+        "rows without an arrival zone: {:?}",
+        p.inserts.len()
+    );
 }
 
 // ── coordinate state: G53 and work-offset switches ────────────────────────

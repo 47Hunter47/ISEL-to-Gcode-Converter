@@ -296,16 +296,24 @@ fn native_arc(
 /// this both turns would run at full feed — the abrupt reversals reported where
 /// the rows dip in and out of a narrow feature.
 ///
-/// A gap with an XY direction is a step-over, and the pass end it makes — two
-/// long rows at the next pass — is a reversal the controller makes on its own:
-/// slowing the rows for it is the straight-line slowdown, so that junction is
-/// judged only when one of the two neighbouring segments is short enough to
-/// slow (4141e56). A gap with no XY direction (a pure-Z infeed at a row end)
-/// is no pass end: it is judged when the meeting is a reversal — rows cut up
-/// and down the same line, antiparallel inside the profile's flat band
-/// (`REVERSAL_DEG`). A long neighbour then slows only inside the
-/// `decel_zone_mm` the zone insertion puts on it, the row itself keeping its
-/// feed.
+/// A gap at least one window wide is a step-over that really separates the
+/// passes, and the pass end it makes — two long rows at the next pass — is a
+/// reversal the controller makes on its own: slowing the rows for it is the
+/// straight-line slowdown, so that junction is judged only when one of the two
+/// neighbouring segments is short enough to slow (4141e56). A narrower gap
+/// separates nothing — it is the vertex itself, whatever its spelling. A pure-Z
+/// infeed at a row end carries no XY direction at all; the same infeed carrying
+/// the lane shift (Mert's boru.ncp spells its reversal `MOVEABS X32 Z-245` where
+/// `MOVEABS Z-146` says the same thing: 62 µm is CAM rounding of a lane no
+/// window-wide step separates) is a step-over in spelling only. Both meetings
+/// are judged when they are reversals — rows cut up and down one line,
+/// antiparallel inside the profile's flat band (`REVERSAL_DEG`); the lane-shift
+/// gap is judged as that head-on meeting on top of its step halves, the halves
+/// because the shift itself is real travel between two slowed row ends. A long
+/// neighbour then slows only inside the `decel_zone_mm` the zone insertion puts
+/// on it, the row itself keeping its feed. A sub-window meeting that is not a
+/// reversal (a jogged step-over at right angles) keeps the neighbour-pair
+/// judgement, refused or not exactly as before.
 fn judge_break(
     b: &Break,
     gap_end: (f64, f64, f64),
@@ -328,14 +336,25 @@ fn judge_break(
     }
     let le = e.0.hypot(e.1).hypot(e.2);
     let lg = gap.0.hypot(gap.1).hypot(gap.2);
-    if le <= TOL_MM || (lg > TOL_MM && !(p.short_seg(b.tail_len) || p.short_seg(le))) {
+    if le <= TOL_MM {
         return;
     }
     let unit = |v: (f64, f64, f64), l: f64| (v.0 / l, v.1 / l, v.2 / l);
     let head = unit(e, le);
-    // The three segments around the break, in travel order: the run's tail
-    // (arriving at `b.start`), the step-over, and the new run's head (arriving
-    // at `head_end`). `at_end` marks the two that end at the vertex.
+    let head_deg = turn_deg(b.dir, head, d3);
+    // The refusal below is for pass ends — gaps at least a window wide. A gap
+    // under one window separates no passes, so a head-on meeting across it is
+    // the row-end reversal itself, spelled with the lane shift on the infeed
+    // line, and stays judged (see the rule above).
+    let hidden = lg > TOL_MM && lg < p.window_mm && head_deg >= REVERSAL_DEG;
+    if lg > TOL_MM && !hidden && !(p.short_seg(b.tail_len) || p.short_seg(le)) {
+        return;
+    }
+    // The three segments around the break, in travel order: the run's tail, the
+    // step-over, and the new run's head. `at_end` marks arrival: the segment
+    // whose far end is the vertex, whose slow zone hands the feed back to the
+    // line before the turn. The step-over and the head leave from their own
+    // start, so their zone rides at the start and the line keeps its feed.
     let tail = Slot {
         line: b.tail_line,
         len: b.tail_len,
@@ -348,7 +367,7 @@ fn judge_break(
         at_end: true,
     };
     let step = Slot { line: b.gap_line, len: lg, from: b.start, to: gap_end, at_end: false };
-    let hd = Slot { line: head_line, len: le, from: gap_end, to: head_end, at_end: true };
+    let hd = Slot { line: head_line, len: le, from: gap_end, to: head_end, at_end: false };
     let mut corner = |deg: f64, a: Slot, c: Slot| {
         let f = factor_with(deg, &p.profile);
         if deg > p.min_turn_deg && f < 1.0 - MIN_REDUCTION {
@@ -360,12 +379,12 @@ fn judge_break(
                 let ins = zone_insert(s.from, s.to, s.at_end, p.decel_zone_mm, if s.at_end { 1.0 } else { f });
                 if p.short_seg(s.len) || ins.is_some() {
                     if let Some(ins) = &ins {
-                        // The step-over is one of the two neighbours of both
-                        // junctions: it is asked for the same point twice.
-                        let list = plan.inserts.entry(s.line).or_default();
-                        if !list.iter().any(|x| (x.t - ins.t).abs() < 1e-9) {
-                            list.push(ins.clone());
-                        }
+                        // The same point can be asked for twice: the run loop
+                        // and the break see one row end from opposite sides,
+                        // and a lane-shifted infeed is judged as its step
+                        // halves and as the head-on meeting. One block
+                        // boundary, one feed — the lower one wins.
+                        plan.add_insert(s.line, ins.clone());
                     }
                     // The leaving side hands the feed to its inserted point, so
                     // the line itself keeps full feed for the rest of its length.
@@ -382,6 +401,12 @@ fn judge_break(
         let (t1, t2) = (turn_deg(b.dir, g, d3), turn_deg(g, head, d3));
         corner(t1, tail, step);
         corner(t2, step, hd);
+        if hidden {
+            // The rows also meet head-on across the shift, and that meeting —
+            // not the two halves — is the reversal: it brings the floor onto
+            // both rows, while the halves price the shift itself.
+            corner(head_deg, tail, hd);
+        }
     } else {
         // A gap with no XY direction: the tool stopped, changed depth, and
         // left along a new direction. Judge it only as a REVERSAL — the tail
@@ -393,16 +418,8 @@ fn judge_break(
         // down the same line — says "the path turns back", which no window
         // reading can explain away. The new run's first segment is the LEAVING
         // side of the meeting: its slow zone sits at its start.
-        let deg = turn_deg(b.dir, head, d3);
-        if deg >= REVERSAL_DEG {
-            corner(
-                deg,
-                tail,
-                Slot {
-                    at_end: false,
-                    ..hd
-                },
-            );
+        if head_deg >= REVERSAL_DEG {
+            corner(head_deg, tail, hd);
         }
     }
 }

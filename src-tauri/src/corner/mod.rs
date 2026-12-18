@@ -187,3 +187,19 @@ pub struct CornerPlan {
     /// `stream::scan_runs`): at least one run came from 3D geometry.
     pub scan3d: bool,
 }
+
+impl CornerPlan {
+    /// Record one deceleration point on a line. More than one judgement can ask
+    /// for the same point: the run loop and the following break see one row end
+    /// from opposite sides, and a sub-window infeed is judged once as its two
+    /// step halves and once as the head-on meeting between them. A block ends at
+    /// one point with one feed, so a repeat must not duplicate it — the lower of
+    /// the two feeds wins, which is what the tighter of the two corners promises.
+    pub(super) fn add_insert(&mut self, line: u64, ins: InsertPoint) {
+        let list = self.inserts.entry(line).or_default();
+        match list.iter_mut().find(|x| (x.t - ins.t).abs() < 1e-9) {
+            Some(x) => x.f = x.f.min(ins.f),
+            None => list.push(ins),
+        }
+    }
+}
